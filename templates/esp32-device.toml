@@ -1,0 +1,110 @@
+name = "ESP32-устройство"
+description = "Прошивка ESP-IDF + плата KiCad + документация, BOM и релизы"
+
+dirs = [
+  "firmware/main",
+  "hardware",
+  "docs",
+  "datasheets",
+  "BOM",
+  "photos",
+  "releases",
+]
+
+readme = '''
+# {{name}}
+
+| | |
+|---|---|
+| Клиент | {{client}} |
+| МК | {{mcu}} |
+| Срок | {{deadline}} |
+| Создан | {{date}} |
+
+{{description}}
+
+## Структура
+
+- `firmware/` — прошивка ESP-IDF (`idf.py set-target esp32 build flash monitor`)
+- `hardware/` — проект KiCad
+- `docs/` — ТЗ, схемы подключения, заметки
+- `datasheets/` — даташиты компонентов
+- `BOM/` — спецификации и заказы
+- `photos/` — фото плат и сборки
+- `releases/` — собранные прошивки и Gerber по версиям (`v1.0/`, `v1.1/` ...)
+
+## Журнал изменений
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+# ESP-IDF
+build/
+sdkconfig.old
+managed_components/
+
+# KiCad
+*-backups/
+*.kicad_prl
+fp-info-cache
+*.lck
+_autosave-*
+
+# Windows
+Thumbs.db
+desktop.ini
+'''
+
+[[files]]
+path = "firmware/CMakeLists.txt"
+content = '''
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project({{slug}})
+'''
+
+[[files]]
+path = "firmware/main/CMakeLists.txt"
+content = '''
+idf_component_register(SRCS "main.c"
+                       INCLUDE_DIRS ".")
+'''
+
+[[files]]
+path = "firmware/main/main.c"
+content = '''
+// {{name}} — {{mcu}}
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+
+static const char *TAG = "main";
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "{{name}} started");
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+'''
+
+[[files]]
+path = "firmware/sdkconfig.defaults"
+content = '''
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+'''
+
+[[files]]
+path = "hardware/{{slug}}.kicad_pro"
+content = '''
+{
+  "meta": {
+    "filename": "{{slug}}.kicad_pro",
+    "version": 1
+  }
+}
+'''

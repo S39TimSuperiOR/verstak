@@ -1,0 +1,47 @@
+[package]
+name = "verstak"
+version = "1.1.0"
+edition = "2021"
+description = "Верстак — помощник для проектов: просмотр и правка файлов, конвертер, полка, поиск"
+repository = "https://github.com/S39TimSuperiOR/verstak"
+build = "build.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links", "x11", "wayland"] }
+raw-window-handle = "0.6"
+window-vibrancy = "0.8"
+global-hotkey = "0.11"
+pdfium-render = "0.9"
+stl_io = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
+arboard = { version = "3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "ico", "tiff"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+chrono = "0.4"
+dirs = "7"
+open = "5"
+calamine = "0.40.0"
+resvg = "0.51.0"
+quick-xml = "0.42.0"
+egui_extras = { version = "0.38", default-features = false }
+# пароль для флешки: храним только PBKDF2-хэш с солью
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha2 = "0.11"
+getrandom = "0.4"
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk"] }
+
+[profile.release]
+opt-level = 3
+# thin LTO: почти та же скорость программы, но сборке нужно в разы меньше памяти
+lto = "thin"
+strip = true
+
+[target.'cfg(windows)'.dependencies]
+# перетаскивание файлов из Верстака в другие программы (Telegram, слайсер, Проводник)
+drag = "2"
+# окно «Выбор папки»
+rfd = { version = "0.15", default-features = false }
+
+[build-dependencies]
+winresource = "0.1.34"

@@ -1,0 +1,107 @@
+name = "STM32 bare-metal"
+description = "Чистый C без HAL: регистры, Makefile, arm-none-eabi-gcc"
+
+dirs = [
+  "firmware/src",
+  "firmware/inc",
+  "firmware/startup",
+  "docs",
+  "datasheets",
+  "releases",
+]
+
+readme = '''
+# {{name}}
+
+| | |
+|---|---|
+| МК | {{mcu}} |
+| Срок | {{deadline}} |
+| Создан | {{date}} |
+
+{{description}}
+
+## Перед первой сборкой
+
+Положи в `firmware/startup/` файлы из STM32CubeF*/CMSIS для своего МК:
+- `startup_<мк>.s`
+- `<мк>_FLASH.ld` (скрипт компоновщика)
+
+и поправь `MCU_FLAGS`, `STARTUP`, `LDSCRIPT` в `firmware/Makefile`.
+
+Сборка: `cd firmware && make`
+Прошивка: `STM32_Programmer_CLI -c port=SWD -w build/{{slug}}.elf -v -rst`
+
+## Журнал
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+Thumbs.db
+desktop.ini
+'''
+
+[[files]]
+path = "firmware/Makefile"
+content = '''
+# {{name}} — {{mcu}}
+TARGET   = {{slug}}
+MCU_FLAGS = -mcpu=cortex-m3 -mthumb
+STARTUP  = startup/startup_stm32f103xb.s
+LDSCRIPT = startup/STM32F103XB_FLASH.ld
+
+CC      = arm-none-eabi-gcc
+OBJCOPY = arm-none-eabi-objcopy
+SIZE    = arm-none-eabi-size
+
+CFLAGS  = $(MCU_FLAGS) -O2 -g -Wall -Wextra -ffunction-sections -fdata-sections -Iinc
+LDFLAGS = $(MCU_FLAGS) -T$(LDSCRIPT) -nostartfiles -Wl,--gc-sections -Wl,-Map=build/$(TARGET).map
+
+SRC = $(wildcard src/*.c)
+OBJ = $(SRC:src/%.c=build/%.o) build/startup.o
+
+all: build/$(TARGET).elf build/$(TARGET).bin
+
+build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/startup.o: $(STARTUP) | build
+	$(CC) $(MCU_FLAGS) -c $< -o $@
+
+build/$(TARGET).elf: $(OBJ)
+	$(CC) $(OBJ) $(LDFLAGS) -o $@
+	$(SIZE) $@
+
+build/$(TARGET).bin: build/$(TARGET).elf
+	$(OBJCOPY) -O binary $< $@
+
+build:
+	mkdir build
+
+clean:
+	rm -rf build
+
+.PHONY: all clean
+'''
+
+[[files]]
+path = "firmware/src/main.c"
+content = '''
+// {{name}} — {{mcu}}, bare-metal
+#include <stdint.h>
+
+int main(void)
+{
+    // TODO: включить тактирование порта (RCC), настроить GPIO, мигнуть светодиодом
+    while (1) {
+    }
+}
+'''

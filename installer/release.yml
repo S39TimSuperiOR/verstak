@@ -1,0 +1,94 @@
+# Источник: installer/release.yml. build.bat копирует его в .github/workflows/release.yml —
+# поправил здесь, запусти build.bat (или скопируй сам), и GitHub получит новую версию.
+# Сборка установщика и релиза на GitHub.
+# Запускается сам, когда в Cargo.toml меняется версия (version = "1.2.0") и это уходит на GitHub.
+# Можно и вручную: вкладка Actions → «Релиз» → Run workflow.
+# Если релиз с такой версией уже есть — ничего не делает.
+name: Релиз
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Версия из Cargo.toml
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $v = $m.Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          gh release view "v$v" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Релиз v$v уже есть — новую версию не собираю"
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Rust
+        if: steps.ver.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Сборка
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          # статическая C-библиотека: exe запускается на любой Windows 10/11 без доп. пакетов
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: PDFium
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Invoke-WebRequest https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz -OutFile pdfium.tgz
+          tar -xzf pdfium.tgz bin/pdfium.dll
+          Move-Item bin\pdfium.dll dist\pdfium.dll -Force
+
+      - name: Проверка exe
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $env:VERSTAK_PDFIUM = "$PWD\dist"
+          $p = Start-Process -FilePath target\x86_64-pc-windows-msvc\release\verstak.exe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput st-out.txt -RedirectStandardError st-err.txt
+          Get-Content st-out.txt, st-err.txt
+          if ($p.ExitCode -ne 0) { throw "self-test не прошёл" }
+
+      - name: Установщик
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          & $iscc.FullName "/DAppVersion=${{ steps.ver.outputs.version }}" installer\verstak.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup: ошибка $LASTEXITCODE" }
+
+      - name: Релиз
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $notes = "Скачай **Verstak-Setup-$v.exe** ниже и запусти. Windows 10/11, 64 бит, права администратора не нужны.`n`nЕсли Windows покажет «Система Windows защитила ваш компьютер» — нажми «Подробнее» → «Выполнить в любом случае» (у программы нет платной цифровой подписи).`n`nУже стоит Верстак? Он сам предложит обновиться — кнопка вверху панели."
+          gh release create "v$v" "dist\Verstak-Setup-$v.exe" --title "Верстак $v" --notes "$notes" --generate-notes

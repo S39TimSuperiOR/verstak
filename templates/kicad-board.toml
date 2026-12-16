@@ -1,0 +1,56 @@
+name = "Плата KiCad"
+description = "Только железо: KiCad, BOM, Gerber для заказа, даташиты"
+
+dirs = [
+  "hardware",
+  "datasheets",
+  "BOM",
+  "gerber",
+  "photos",
+  "releases",
+]
+
+readme = '''
+# {{name}}
+
+| | |
+|---|---|
+| Клиент | {{client}} |
+| Основной компонент | {{mcu}} |
+| Срок | {{deadline}} |
+| Создан | {{date}} |
+
+{{description}}
+
+## Структура
+
+- `hardware/` — проект KiCad
+- `BOM/` — спецификация и заказ компонентов
+- `gerber/` — текущие Gerber и сверловка
+- `releases/` — то, что ушло на производство, по ревизиям (`rev1/`, `rev2/` ...)
+
+## Ревизии
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+*-backups/
+*.kicad_prl
+fp-info-cache
+*.lck
+_autosave-*
+Thumbs.db
+desktop.ini
+'''
+
+[[files]]
+path = "hardware/{{slug}}.kicad_pro"
+content = '''
+{
+  "meta": {
+    "filename": "{{slug}}.kicad_pro",
+    "version": 1
+  }
+}
+'''

@@ -1,0 +1,10 @@
+name = "Пустой проект"
+description = "Только папка и README"
+
+readme = '''
+# {{name}}
+
+Создан: {{date}}
+
+{{description}}
+'''
