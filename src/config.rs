@@ -49,6 +49,8 @@ pub struct Config {
     pub welcome_seen: bool,
     /// Проверять новые версии на GitHub при запуске
     pub check_updates: bool,
+    /// На каком экране панель: "right" — самый правый монитор, "primary" — основной
+    pub dock_screen: String,
     /// Пароль Верстака для флешки: только хэш (см. lock.rs). Пусто — пароль не задан
     pub usb_lock: String,
 }
@@ -79,6 +81,7 @@ impl Default for Config {
             welcome_seen: false,
             check_updates: true,
             usb_lock: String::new(),
+            dock_screen: "right".into(),
         }
     }
 }

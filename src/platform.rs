@@ -1,29 +1,88 @@
 //! Рабочая область экрана (без панели задач) — чтобы прижать окно к правому краю.
 
-/// Рабочая область основного монитора в физических пикселях: (left, top, right, bottom).
+/// Рабочие области всех мониторов в физических пикселях: ((left, top, right, bottom), основной?)
 #[cfg(windows)]
-pub fn work_area_px() -> Option<(i32, i32, i32, i32)> {
+pub fn monitors_px() -> Vec<((i32, i32, i32, i32), bool)> {
     #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    #[derive(Clone, Copy, Default)]
+    struct R {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
     }
+    #[repr(C)]
+    #[allow(dead_code)] // поле mon есть в MONITORINFO, но нам не нужно
+    struct MonitorInfo {
+        cb: u32,
+        mon: R,
+        work: R,
+        flags: u32,
+    }
+    type List = Vec<((i32, i32, i32, i32), bool)>;
     #[link(name = "user32")]
     extern "system" {
-        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut core::ffi::c_void, win_ini: u32) -> i32;
+        fn EnumDisplayMonitors(hdc: isize, clip: *const R, cb: unsafe extern "system" fn(isize, isize, *mut R, isize) -> i32, data: isize) -> i32;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
     }
-    const SPI_GETWORKAREA: u32 = 0x0030;
-    let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: SPI_GETWORKAREA пишет ровно одну структуру RECT по переданному указателю.
-    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut Rect as *mut _, 0) };
-    (ok != 0 && r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+    // SAFETY: data — указатель на наш Vec, живой всё время вызова EnumDisplayMonitors;
+    // MonitorInfo совпадает с MONITORINFO (cbSize задан).
+    unsafe extern "system" fn each(hmon: isize, _hdc: isize, _r: *mut R, data: isize) -> i32 {
+        let list = &mut *(data as *mut List);
+        let mut mi = MonitorInfo { cb: std::mem::size_of::<MonitorInfo>() as u32, mon: R::default(), work: R::default(), flags: 0 };
+        if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.work.r > mi.work.l && mi.work.b > mi.work.t {
+            list.push(((mi.work.l, mi.work.t, mi.work.r, mi.work.b), mi.flags & 1 != 0));
+        }
+        1
+    }
+    let mut list: List = Vec::new();
+    // SAFETY: см. выше; без hdc и обрезки — перечисляются все мониторы
+    unsafe {
+        EnumDisplayMonitors(0, std::ptr::null(), each, &mut list as *mut List as isize);
+    }
+    list
 }
 
 #[cfg(not(windows))]
-pub fn work_area_px() -> Option<(i32, i32, i32, i32)> {
-    None
+pub fn monitors_px() -> Vec<((i32, i32, i32, i32), bool)> {
+    Vec::new()
+}
+
+/// Экран для панели: "primary" — основной, иначе — самый правый (язычок всегда у правого края
+/// всего рабочего стола, а не на стыке двух мониторов).
+/// Прямоугольник в пикселях: (left, top, right, bottom)
+pub type Area = (i32, i32, i32, i32);
+
+pub fn pick_monitor(list: &[(Area, bool)], mode: &str) -> Option<Area> {
+    if mode == "primary" {
+        if let Some(m) = list.iter().find(|m| m.1) {
+            return Some(m.0);
+        }
+    }
+    // самый правый край; при равенстве — основной, потом верхний
+    list.iter().max_by_key(|m| (m.0 .2, m.1, -m.0 .1)).map(|m| m.0)
+}
+
+/// Рабочая область экрана для панели в физических пикселях: (left, top, right, bottom).
+pub fn work_area_px(mode: &str) -> Option<(i32, i32, i32, i32)> {
+    pick_monitor(&monitors_px(), mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_monitor;
+
+    #[test]
+    fn rightmost_monitor_wins() {
+        // ноутбук основной слева, монитор справа
+        let l = [((0, 0, 1920, 1032), true), ((1920, 0, 4480, 1400), false)];
+        assert_eq!(pick_monitor(&l, "right"), Some((1920, 0, 4480, 1400)));
+        assert_eq!(pick_monitor(&l, "primary"), Some((0, 0, 1920, 1032)));
+        // основной справа, второй слева (отрицательные координаты)
+        let l = [((-1920, 0, 0, 1040), false), ((0, 0, 2560, 1400), true)];
+        assert_eq!(pick_monitor(&l, "right"), Some((0, 0, 2560, 1400)));
+        assert_eq!(pick_monitor(&[], "right"), None);
+    }
 }
 
 /// Сохранённый дескриптор окна — чтобы включать/выключать стекло из настроек.

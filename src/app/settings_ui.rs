@@ -353,6 +353,12 @@ impl VerstakApp {
                     row(ui, "Ширина панели", "Доля ширины экрана. В просмотре файла панель можно временно растянуть.", |ui| {
                         ui.add(egui::Slider::new(&mut d.dock_width_pct, 20..=50).suffix(" %"));
                     });
+                    row(ui, "Экран", "Если мониторов несколько: язычок у правого края самого правого из них или на основном экране.", |ui| {
+                        ui.vertical(|ui| {
+                            ui.radio_value(&mut d.dock_screen, "right".to_string(), "Самый правый монитор");
+                            ui.radio_value(&mut d.dock_screen, "primary".to_string(), "Основной экран");
+                        });
+                    });
                     row(ui, "Язычок", "Высота язычка у правого края: 0 % — вверху, 100 % — внизу.", |ui| {
                         ui.add(egui::Slider::new(&mut d.tab_pos_pct, 5..=95).suffix(" %"));
                     });
@@ -584,7 +590,11 @@ impl VerstakApp {
             self.close_settings(ctx);
             self.group_filter = None;
             self.apply_effect();
-            if old.dock_right != self.cfg.dock_right || old.dock_width_pct != self.cfg.dock_width_pct || old.tab_pos_pct != self.cfg.tab_pos_pct {
+            if old.dock_right != self.cfg.dock_right
+                || old.dock_width_pct != self.cfg.dock_width_pct
+                || old.tab_pos_pct != self.cfg.tab_pos_pct
+                || old.dock_screen != self.cfg.dock_screen
+            {
                 self.apply_mode(ctx);
                 if self.cfg.dock_right {
                     // показать панель с новой шириной сразу

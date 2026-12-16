@@ -263,10 +263,10 @@ fn today() -> String {
 }
 
 /// Рабочая область экрана в точках egui (без панели задач).
-fn work_area(ctx: &egui::Context) -> Option<egui::Rect> {
+fn work_area(ctx: &egui::Context, screen: &str) -> Option<egui::Rect> {
     // пока система не сообщила масштаб (125 %, 150 %…), не считаем — иначе язычок уедет мимо края
     let ppp = ctx.input(|i| i.viewport().native_pixels_per_point)?;
-    if let Some((l, t, r, b)) = crate::platform::work_area_px() {
+    if let Some((l, t, r, b)) = crate::platform::work_area_px(screen) {
         return Some(egui::Rect::from_min_max(
             egui::pos2(l as f32 / ppp, t as f32 / ppp),
             egui::pos2(r as f32 / ppp, b as f32 / ppp),
@@ -864,8 +864,10 @@ impl VerstakApp {
             match text.parse::<HotKey>() {
                 Ok(hk) => match mgr.register(hk) {
                     Ok(()) => Some(hk),
-                    Err(e) => {
-                        errors.push(format!("Клавиша {text} занята другой программой: {e}"));
+                    Err(_) => {
+                        errors.push(format!(
+                            "{text} уже занята другой программой. Панель открывается и язычком у правого края; клавишу можно сменить: Настройки → Клавиши"
+                        ));
                         None
                     }
                 },
@@ -1217,7 +1219,7 @@ impl VerstakApp {
 
     /// Геометрия выдвижной панели в точках экрана.
     fn drawer_geo(&self, ctx: &egui::Context) -> Option<DrawerGeo> {
-        let area = work_area(ctx)?;
+        let area = work_area(ctx, &self.cfg.dock_screen)?;
         let max_w = area.width() * 0.5;
         let pct = self.width_override.unwrap_or(self.cfg.dock_width_pct).clamp(20, 50) as f32 / 100.0;
         let panel_w = (area.width() * pct).clamp(380.0_f32.min(max_w), max_w);
