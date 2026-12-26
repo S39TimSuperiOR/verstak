@@ -6,15 +6,20 @@ use crate::project::{self, Meta, NewProject, Project, Status};
 use crate::templates::{self, Template};
 use crate::theme;
 use crate::recent::Recent;
+use crate::work::{Work, Works};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use eframe::egui;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+mod home;
 mod settings_ui;
+mod shelf_ui;
+use home::Keys;
 use settings_ui::SetTab;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -26,6 +31,8 @@ enum StatusFilter {
 
 const TAB_W: f32 = 16.0;
 const TAB_H: f32 = 84.0;
+/// Панель «плавает»: отступ от краёв экрана, в нём же помещается тень
+const INSET: f32 = 10.0;
 const ANIM_SECS: f32 = 0.25;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -44,30 +51,12 @@ struct DrawerGeo {
     x_closed: f32,
 }
 
-/// Быстрые фильтры по типу содержимого
-const CATEGORIES: &[(&str, &[&str])] = &[
-    ("Все", &[]),
-    ("Код", &["ESP-IDF", "PlatformIO", "Arduino", "STM32Cube", "Make", "Rust", "Flutter"]),
-    ("Платы", &["KiCad", "Sprint Layout", "Gerber", "Proteus"]),
-    ("3D", &["3D"]),
-    ("PDF", &["PDF"]),
-    ("Corel", &["Corel"]),
-    ("Фото · QR", &["Фото"]),
-    ("Документы", &["Docs", "DWG"]),
-];
-
 /// Вкладки панели
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Projects,
     Shelf,
     Clip,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum SortMode {
-    Folders,
-    Recent,
 }
 
 /// Действия из списка — выполняются после отрисовки (чтобы не держать заимствование)
@@ -86,13 +75,48 @@ enum Act {
     EditorAt(PathBuf, usize),
     /// Конвертировать файл(ы)
     Convert(crate::convert::Conv, Vec<PathBuf>),
+    /// модели КОМПАСа → STL или STEP
+    Export(Vec<PathBuf>, crate::kompas::Format),
     Status(usize, Status),
+    /// Отправить модели в слайсер; номер — не в основной, а в другой из найденных
+    Slice(Vec<PathBuf>, Option<usize>),
+    /// Файлы в буфер обмена — вставить в Telegram, письмо, Проводник
+    CopyFiles(Vec<PathBuf>),
+    CopyPath(PathBuf),
+    Shelf(Vec<PathBuf>),
+    Unshelf(PathBuf),
+    ShelfClear,
+    /// Разложить полку по папкам проекта; true — копией
+    ShelfTo(PathBuf, bool),
+    CopyText(String),
+    AddSnippet(String, String),
+    DelSnippet(usize),
+    /// Потащили мышкой в другую программу
+    Drag(Vec<PathBuf>),
     NewProject,
     /// Новый файл (таблица, документ, заметка) в папке проекта
     NewFile(PathBuf, crate::editors::NewKind),
     /// «Сохранить версию» на GitHub
     GitSave(PathBuf),
-    Settings,
+    /// Первая загрузка проекта на GitHub
+    GitAdd(PathBuf),
+    /// Выбрать папку проектов
+    PickRoot,
+    // ---- вид главного экрана
+    ShowRecent(bool),
+    MoreFresh(usize),
+    /// Раскрыть или свернуть папку в «Свежем»
+    Fold(PathBuf, bool),
+    /// Показать больше строк в папке (None — в результатах поиска)
+    More(Option<PathBuf>, usize),
+    /// Раскрыть проект в списке (None — свернуть)
+    Expand(Option<PathBuf>),
+    /// Перейти к проекту
+    Goto(PathBuf),
+    Sort(&'static str),
+    /// Проекты карточками или строками
+    View(&'static str),
+    DropFilters,
 }
 
 /// Что сделать после вопроса «сохранить правки?»
@@ -102,6 +126,7 @@ enum Leave {
     Step(i32),
     Act(Box<Act>),
     Quit,
+    Update,
 }
 
 struct Toast {
@@ -110,7 +135,33 @@ struct Toast {
     at: Instant,
 }
 
-type JobRx = Receiver<Result<Vec<PathBuf>, String>>;
+/// Готовые файлы и, если получилось не всё, — что не вышло
+pub type JobResult = Result<(Vec<PathBuf>, Option<String>), String>;
+type JobRx = Receiver<JobResult>;
+
+/// Что сделать с результатом фоновой работы
+enum Then {
+    Shelf,
+    /// открыть в слайсере вместе с этими уже готовыми файлами
+    Slice(crate::slicer::Slicer, Vec<PathBuf>),
+}
+
+struct Job {
+    label: String,
+    /// с чего начать сообщение, если не вышло
+    fail: String,
+    rx: JobRx,
+    then: Then,
+    /// какие файлы сейчас сохраняет КОМПАС
+    outs: Vec<PathBuf>,
+}
+
+struct Scan {
+    projects: Vec<Project>,
+    groups: Vec<String>,
+    /// «Загрузки» и рабочий стол
+    places: Vec<Project>,
+}
 
 pub struct VerstakApp {
     cfg: Config,
@@ -119,7 +170,29 @@ pub struct VerstakApp {
 
     projects: Vec<Project>,
     groups: Vec<String>,
-    scan_rx: Option<Receiver<(Vec<Project>, Vec<String>)>>,
+    places: Vec<Project>,
+    scan_rx: Option<Receiver<Scan>>,
+    /// номер сканирования: по нему видно, что список устарел
+    scan_gen: u64,
+    /// слежение за папками: приходят изменившиеся файлы
+    /// за чем следим: папка и её изменения
+    watch: Vec<(PathBuf, Receiver<crate::watch::Change>)>,
+    /// что перенесли, пока Верстак работает: даты у таких файлов старые, а появились они сейчас
+    moves: HashMap<PathBuf, SystemTime>,
+    /// какие типы файлов вообще есть (по номерам `CATEGORIES`) — остальные фильтры не показываем
+    have: Vec<bool>,
+    /// когда на диске что-то изменилось после последнего сканирования
+    changed: Option<Instant>,
+    /// появилось новое, а панель ещё не открывали — точка на язычке
+    news: bool,
+    /// когда панель спрятали
+    closed_at: Option<Instant>,
+    slicers: Vec<crate::slicer::Slicer>,
+    slicers_rx: Option<Receiver<Vec<crate::slicer::Slicer>>>,
+    /// редактор кода, если он нужен и есть на компьютере
+    editor: Option<actions::Editor>,
+    /// все найденные редакторы — для списка в настройках
+    editors: Vec<actions::Editor>,
 
     search: String,
     group_filter: Option<String>,
@@ -128,6 +201,10 @@ pub struct VerstakApp {
     new_open: bool,
     /// ждёт ответа «сохранить правки?»
     leave: Option<Leave>,
+    /// ждёт ответа «модель новее выгрузки — что печатать?»
+    outdated: Option<(crate::slicer::Slicer, crate::slicer::Plan)>,
+    /// что и когда отправили в слайсер последним
+    sliced: Option<(Vec<PathBuf>, Option<usize>, Instant)>,
     /// окно «Новый файл»: папка проекта, тип, имя
     new_file: Option<(PathBuf, crate::editors::NewKind, String)>,
     /// окно «Переименовать»: новое имя
@@ -137,8 +214,15 @@ pub struct VerstakApp {
     /// окно «GitHub»: версии и загрузка проектов
     github: crate::github_ui::GitHubUi,
     last_scan: Option<Instant>,
+    /// сколько длился последний просмотр папки проектов
+    scan_cost: Duration,
     np: NewProject,
     tpl_idx: usize,
+    /// в списке шаблонов — и те, что для других занятий
+    tpl_all: bool,
+    /// чем человек занимается: выбрал сам или видно по его проектам
+    works: Works,
+    has_git: bool,
     focus_name: bool,
 
     settings_open: bool,
@@ -152,10 +236,7 @@ pub struct VerstakApp {
     /// выбранный с клавиатуры пункт
     sel: usize,
     nav_len: usize,
-    key_down: bool,
-    key_up: bool,
-    key_enter: bool,
-    key_alt: Option<u8>,
+    keys: Keys,
     scroll_to_sel: bool,
     focus_search: bool,
     hotkey_mgr: Option<GlobalHotKeyManager>,
@@ -168,12 +249,17 @@ pub struct VerstakApp {
     snippets: crate::shelf::Snippets,
     clips: Vec<crate::shelf::ClipItem>,
     clipboard: Option<arboard::Clipboard>,
+    /// какое содержимое буфера уже просмотрено
+    clip_seq: u32,
     last_clip_poll: Instant,
-    shelf_target: Option<PathBuf>,
     new_snip_key: String,
     new_snip_text: String,
     #[cfg_attr(not(windows), allow(dead_code))]
     drag_icon: Vec<u8>,
+    /// когда закончили тащить файл наружу: его же не ловим обратно на полку
+    dragged_at: Option<Instant>,
+    /// после перетаскивания egui не видел, что кнопку мыши отпустили, — сообщить ему
+    release_mouse: bool,
     quitting: bool,
     viewer: Option<crate::preview::Viewer>,
     ctx: Option<egui::Context>,
@@ -181,21 +267,25 @@ pub struct VerstakApp {
     pdf: Option<crate::preview::PdfEngine>,
     gl: Option<Arc<eframe::glow::Context>>,
     width_override: Option<u32>,
-    /// Идущие конвертации: (что делаем, канал с результатом)
-    jobs: Vec<(String, JobRx)>,
-    // ---- поиск по содержимому
-    docs: Vec<crate::index::Doc>,
-    index_rx: Option<Receiver<Vec<crate::index::Doc>>>,
-    pdf_owner: std::collections::HashMap<PathBuf, String>,
-    index_mem: usize,
-    hits_key: (String, usize),
-    hits: Vec<crate::index::Hit>,
-    key_ctrl_enter: bool,
+    /// Идущие конвертации и выгрузки
+    jobs: Vec<Job>,
+    /// поиск по содержимому
+    index: crate::index::Index,
     key_left: bool,
     key_right: bool,
     category: usize,
-    sort: SortMode,
+    home: home::Home,
+    view: home::View,
+    thumbs: std::cell::RefCell<crate::thumbs::Thumbs>,
+    /// фон панели в этом кадре
+    backdrop: Option<theme::Backdrop>,
+    /// насколько прокручен список: свет на фоне отстаёт от него
+    scrolled: f32,
+    /// окно активно
+    active: bool,
     window: Option<crate::platform::WindowRef>,
+    /// почему сейчас нельзя выключать компьютер — это уже сказано Windows
+    hold: Option<String>,
     open_on_start: bool,
     anim_start: Instant,
     seen_focus: bool,
@@ -216,7 +306,7 @@ pub struct VerstakApp {
 
 /// Маленькая PNG-картинка, которую Windows показывает под курсором при перетаскивании
 fn drag_icon_png() -> Vec<u8> {
-    let acc = theme::accent();
+    let f = &theme::cur().flap;
     let img = image::RgbaImage::from_fn(48, 48, |x, y| {
         let (dx, dy) = (x as f32 - 23.5, y as f32 - 23.5);
         // скруглённый квадрат с диагональным градиентом
@@ -225,7 +315,7 @@ fn drag_icon_png() -> Vec<u8> {
             return image::Rgba([0, 0, 0, 0]);
         }
         let t = ((x + y) as f32 / 94.0).clamp(0.0, 1.0);
-        let c = theme::lerp(acc.a, acc.b, t);
+        let c = theme::lerp(f.a, f.b, t);
         image::Rgba([c.r(), c.g(), c.b(), 235])
     });
     let mut buf = std::io::Cursor::new(Vec::new());
@@ -233,29 +323,10 @@ fn drag_icon_png() -> Vec<u8> {
     buf.into_inner()
 }
 
-fn human_size(b: u64) -> String {
-    const K: f64 = 1024.0;
-    let b = b as f64;
-    if b < K { format!("{b:.0} Б") }
-    else if b < K * K { format!("{:.0} КБ", b / K) }
-    else if b < K * K * K { format!("{:.1} МБ", b / K / K) }
-    else { format!("{:.1} ГБ", b / K / K / K) }
-}
-
-trait TapSort {
-    fn tap_sort(self, projects: &[Project], mode: SortMode) -> Vec<usize>;
-}
-impl TapSort for Vec<usize> {
-    fn tap_sort(mut self, projects: &[Project], mode: SortMode) -> Vec<usize> {
-        match mode {
-            SortMode::Recent => self.sort_by_key(|&i| std::cmp::Reverse(projects[i].modified)),
-            SortMode::Folders => self.sort_by(|&a, &b| {
-                let (pa, pb) = (&projects[a], &projects[b]);
-                pa.group.cmp(&pb.group).then_with(|| pa.rel.to_lowercase().cmp(&pb.rel.to_lowercase()))
-            }),
-        }
-        self
-    }
+/// «рычаг.stl» или «рычаг.stl и ещё 3»
+fn names(files: &[PathBuf]) -> String {
+    let first = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if files.len() > 1 { format!("{first} и ещё {}", files.len() - 1) } else { first }
 }
 
 fn today() -> String {
@@ -276,11 +347,17 @@ fn work_area(ctx: &egui::Context, screen: &str) -> Option<egui::Rect> {
     Some(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(m.x, m.y - 48.0)))
 }
 
+/// Поле окна «Новый проект»
+fn np_edit<'a>(text: &'a mut String, hint: &str, width: f32) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text).hint_text(hint.to_string()).desired_width(width)
+}
+
 impl VerstakApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Config::load();
-        theme::set_accent(&cfg.accent);
+        theme::set(&cfg.accent);
         theme::setup_style(&cc.egui_ctx);
+        theme::motion::set_calm(!crate::platform::animations());
         use raw_window_handle::HasWindowHandle;
         let window = cc.window_handle().ok().map(|h| crate::platform::WindowRef(h.as_raw()));
         let tdir = config::templates_dir();
@@ -289,24 +366,42 @@ impl VerstakApp {
         let mut app = Self {
             settings_draft: cfg.clone(),
             settings_root_text: cfg.projects_root.display().to_string(),
+            editor: actions::editor(&cfg.editor_cmd),
+            editors: Vec::new(),
             cfg,
             templates,
             template_errors,
             projects: Vec::new(),
             groups: Vec::new(),
+            places: Vec::new(),
             scan_rx: None,
+            scan_gen: 0,
+            watch: Vec::new(),
+            moves: HashMap::new(),
+            have: Vec::new(),
+            changed: None,
+            news: false,
+            closed_at: None,
+            slicers: Vec::new(),
+            slicers_rx: None,
             search: String::new(),
             group_filter: None,
             status_filter: StatusFilter::Current,
             new_open: false,
             leave: None,
+            outdated: None,
+            sliced: None,
             new_file: None,
             rename: None,
             usb: Default::default(),
             github: Default::default(),
             last_scan: None,
-            np: NewProject { date_prefix: true, ..Default::default() },
+            scan_cost: Duration::ZERO,
+            np: NewProject::default(),
             tpl_idx: 0,
+            tpl_all: false,
+            works: Works::default(),
+            has_git: false,
             focus_name: false,
             settings_open: false,
             toast: None,
@@ -314,10 +409,7 @@ impl VerstakApp {
             recent: Recent::load(),
             sel: 0,
             nav_len: 0,
-            key_down: false,
-            key_up: false,
-            key_enter: false,
-            key_alt: None,
+            keys: Keys::default(),
             scroll_to_sel: false,
             focus_search: false,
             hotkey_mgr: None,
@@ -329,11 +421,13 @@ impl VerstakApp {
             snippets: crate::shelf::Snippets::load(),
             clips: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
+            clip_seq: 0,
             last_clip_poll: Instant::now(),
-            shelf_target: None,
             new_snip_key: String::new(),
             new_snip_text: String::new(),
             drag_icon: drag_icon_png(),
+            dragged_at: None,
+            release_mouse: false,
             quitting: false,
             viewer: None,
             ctx: Some(cc.egui_ctx.clone()),
@@ -342,18 +436,18 @@ impl VerstakApp {
             gl: cc.gl.clone(),
             width_override: None,
             jobs: Vec::new(),
-            docs: Vec::new(),
-            index_rx: None,
-            pdf_owner: std::collections::HashMap::new(),
-            index_mem: 0,
-            hits_key: (String::new(), 0),
-            hits: Vec::new(),
-            key_ctrl_enter: false,
+            index: Default::default(),
             key_left: false,
             key_right: false,
             category: 0,
-            sort: SortMode::Folders,
+            home: Default::default(),
+            view: Default::default(),
+            thumbs: std::cell::RefCell::new(crate::thumbs::Thumbs::start(&cc.egui_ctx)),
+            backdrop: None,
+            scrolled: 0.0,
+            active: false,
             window,
+            hold: None,
             open_on_start: false,
             anim_start: Instant::now(),
             seen_focus: false,
@@ -368,9 +462,8 @@ impl VerstakApp {
             update: Default::default(),
             mode_applied: false,
         };
-        // новый компьютер: стандартную папку проектов просто создаём
-        if !app.cfg.projects_root.exists() && app.cfg.projects_root == Config::default().projects_root {
-            let _ = std::fs::create_dir_all(&app.cfg.projects_root);
+        if app.cfg.welcome_seen {
+            app.make_default_root();
         }
         if !app.cfg.welcome_seen {
             // первый запуск: панель выезжает сама и показывает знакомство
@@ -384,7 +477,6 @@ impl VerstakApp {
                 true,
             );
         }
-        app.apply_effect();
         // глобальная клавиша: обработчик будит окно, даже когда оно ничего не рисует
         {
             let ctx = cc.egui_ctx.clone();
@@ -412,8 +504,110 @@ impl VerstakApp {
                 let _ = std::fs::write(&seen, b"");
             }
         }
+        app.find_works();
+        app.watch_folders();
+        app.find_slicers();
         app.rescan();
         app
+    }
+
+    /// Чем человек занимается: что выбрал, а если не выбирал — судим по его проектам
+    fn find_works(&mut self) {
+        self.works = match &self.cfg.work {
+            Some(ids) => Works::from_ids(ids),
+            None => Works::guess(&self.projects),
+        };
+        self.snippets.suit(self.works);
+    }
+
+    fn set_works(&mut self, works: Works) {
+        self.cfg.work = Some(works.ids());
+        if let Err(e) = self.cfg.save() {
+            self.notify(e, true);
+        }
+        self.find_works();
+    }
+
+    /// Что отметить заранее, пока человек не выбрал сам: по проектам, а если их ещё нет — по программам
+    fn likely_works(&self) -> Works {
+        if self.cfg.work.is_some() || !self.works.is_empty() {
+            return self.works;
+        }
+        let models = (!self.slicers.is_empty()).then_some(Work::Models);
+        let code = self.editor.is_some().then_some(Work::Code);
+        [models, code].into_iter().flatten().fold(Works::default(), Works::with)
+    }
+
+    /// Следить за папкой проектов и «Загрузками»: новые файлы появляются в списке сами
+    fn watch_folders(&mut self) {
+        let Some(ctx) = self.ctx.clone() else { return };
+        let mut dirs = vec![self.cfg.projects_root.clone()];
+        dirs.extend(self.places_dirs().into_iter().map(|d| d.1));
+        self.watch = dirs
+            .iter()
+            .filter_map(|d| {
+                let ctx = ctx.clone();
+                crate::watch::start(d, move || ctx.request_repaint()).map(|rx| (d.clone(), rx))
+            })
+            .collect();
+    }
+
+    fn places_dirs(&self) -> Vec<(&'static str, PathBuf)> {
+        if !self.cfg.fresh_places {
+            return Vec::new();
+        }
+        [("Загрузки", dirs::download_dir()), ("Рабочий стол", dirs::desktop_dir())]
+            .into_iter()
+            .filter_map(|(n, d)| Some((n, d.filter(|d| d.is_dir() && !d.starts_with(&self.cfg.projects_root))?)))
+            .collect()
+    }
+
+    /// Найти слайсеры (в фоне); первый в списке — основной
+    fn find_slicers(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let (ctx, want) = (self.ctx.clone(), self.cfg.slicer.trim().to_string());
+        std::thread::spawn(move || {
+            let mut all = crate::slicer::detect();
+            crate::slicer::prefer(&mut all, &want);
+            let _ = tx.send(all);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.slicers_rx = Some(rx);
+    }
+
+    /// Изменения на диске: обновить список, а при спрятанной панели — ещё и поставить точку на язычок
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        if let Some(v) = self.slicers_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.slicers = v;
+            self.slicers_rx = None;
+        }
+        let hidden = self.cfg.dock_right && self.drawer == Drawer::Closed;
+        for (root, rx) in &self.watch {
+            for c in rx.try_iter() {
+                self.changed = Some(Instant::now());
+                if c.moved {
+                    if self.moves.len() > 1000 {
+                        self.moves.clear();
+                    }
+                    self.moves.insert(c.path.clone(), SystemTime::now());
+                }
+                let rel = c.path.strip_prefix(root).unwrap_or(&c.path);
+                self.news |= hidden && crate::watch::notable(rel, *root == self.cfg.projects_root) && c.path.is_file();
+            }
+        }
+        let Some(at) = self.changed else { return };
+        // ждём, пока программа допишет файлы; спрятанной панели спешить некуда
+        let (quiet, pause) = if hidden { (3000, 20) } else { (500, 2) };
+        // папка проектов огромная или сетевая: просмотр долгий — и делаем его реже
+        let pause = Duration::from_secs(pause).max((self.scan_cost * 5).min(Duration::from_secs(120)));
+        let due = at.elapsed() >= Duration::from_millis(quiet) && self.last_scan.is_none_or(|t| t.elapsed() >= pause);
+        if due && self.scan_rx.is_none() {
+            self.scan(false);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
     }
 
     fn open_viewer(&mut self, path: PathBuf) {
@@ -468,6 +662,11 @@ impl VerstakApp {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Leave::Update => {
+                if let Some((m, e)) = self.update.run() {
+                    self.notify(m, e);
+                }
+            }
         }
     }
 
@@ -480,7 +679,7 @@ impl VerstakApp {
         let path = v.path.clone();
         match v.save() {
             Ok(p) if p == path => {
-                self.notify("Сохранено · прежняя версия — в резервных копиях (Настройки → Резервные копии)", false);
+                self.notify("Сохранено · прежняя версия — в копиях правок (Настройки → Данные)", false);
                 true
             }
             Ok(copy) => {
@@ -524,112 +723,111 @@ impl VerstakApp {
     }
 
     fn viewer_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::preview::Kind;
+        use theme::ic;
         let ctx = ui.ctx().clone();
         let Some(v) = &self.viewer else { return };
         let path = v.path.clone();
         let kind = v.kind;
-        let info = v.info();
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let list: Vec<&PathBuf> = self.siblings.iter().filter(|p| crate::preview::kind_of(p).is_some()).collect();
-        let pos = list.iter().position(|p| **p == path).map(|i| format!("{} / {}", i + 1, list.len()));
         let mut close = false;
         let mut step = 0;
         let mut wide = false;
         let mut save = false;
         let mut rename = false;
-        let editable = v.editable();
-        let dirty = v.dirty();
-        let mut act: Option<Act> = None;
-        ui.horizontal_wrapped(|ui| {
-            if theme::ghost_button(ui, "‹ Назад").on_hover_text("Esc").clicked() {
+        let (editable, dirty) = (v.editable(), v.dirty());
+        let mut acts: Vec<Act> = Vec::new();
+        let mut sub = v.info();
+        if let Some(i) = list.iter().position(|p| **p == path).filter(|_| list.len() > 1) {
+            sub = format!("{} из {}  ·  {sub}", i + 1, list.len());
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::icon_text(ui, ic::LEFT, "Назад").on_hover_text("К списку (Esc)").clicked() {
                 close = true;
             }
-            if list.len() > 1 {
-                if theme::ghost_button(ui, "←").on_hover_text("Предыдущий файл").clicked() {
-                    step = -1;
-                }
-                if theme::ghost_button(ui, "→").on_hover_text("Следующий файл").clicked() {
-                    step = 1;
-                }
-            }
-            if theme::primary_button(ui, "Открыть").on_hover_text("В программе по умолчанию (Ctrl+Enter)").clicked() {
-                act = Some(Act::Open(path.clone()));
-            }
-            if theme::ghost_button(ui, "В папке").clicked() {
-                act = Some(Act::Reveal(path.clone()));
-            }
-            if editable {
-                if dirty && theme::primary_button(ui, "Сохранить").on_hover_text("Ctrl+S · прежняя версия уходит в резервные копии").clicked() {
-                    save = true;
-                }
-                if theme::ghost_button(ui, "Переименовать").clicked() {
-                    rename = true;
-                }
-            }
-            if kind == crate::preview::Kind::Text && theme::ghost_button(ui, "VS Code").clicked() {
-                act = Some(Act::Editor(path.clone()));
-            }
-            let opts = crate::convert::options_for(&path);
-            if !opts.is_empty() {
-                ui.menu_button("Конвертировать", |ui| {
-                    for c in opts {
-                        if ui.button(c.label()).clicked() {
-                            act = Some(Act::Convert(c, vec![path.clone()]));
-                            ui.close();
-                        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let m = theme::icon_button(ui, ic::MORE);
+                egui::Popup::menu(&m).show(|ui| {
+                    self.file_menu(ui, std::slice::from_ref(&path), &mut acts);
+                    if editable && theme::menu_item(ui, ic::RENAME, "Переименовать").clicked() {
+                        rename = true;
                     }
                 });
-            }
-            if self.cfg.dock_right {
-                let label = if self.width_override.is_some() { "Уже" } else { "Шире" };
-                if theme::ghost_button(ui, label).on_hover_text("Временно растянуть панель на пол-экрана").clicked() {
-                    wide = true;
+                if self.cfg.dock_right {
+                    let on = self.width_override.is_some();
+                    let r = theme::icon_button(ui, if on { ic::NARROW } else { ic::WIDE });
+                    wide = r.on_hover_text(if on { "Вернуть обычную ширину" } else { "Растянуть панель на пол-экрана" }).clicked();
                 }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let kind_label = match kind {
-                crate::preview::Kind::Pdf => "PDF",
-                crate::preview::Kind::Model => "3D",
-                crate::preview::Kind::Image => "Фото",
-                crate::preview::Kind::Pcb => "KiCad",
-                crate::preview::Kind::Table => "Excel",
-                crate::preview::Kind::Doc => "Word",
-                crate::preview::Kind::Text => "Текст",
-            };
-            let col_key = match kind {
-                crate::preview::Kind::Table | crate::preview::Kind::Doc => "Docs",
-                crate::preview::Kind::Text => "Код",
-                _ => kind_label,
-            };
-            theme::pill(ui, kind_label, theme::kind_color(col_key));
-            ui.add(egui::Label::new(egui::RichText::new(&name).font(egui::FontId::new(15.0, theme::semibold())).color(theme::TEXT)).truncate());
-        });
-        let mut sub = info;
-        if let Some(p) = pos {
-            sub = format!("{p}  ·  {sub}");
-        }
-        ui.label(egui::RichText::new(sub).small().color(theme::TEXT_2));
-        if !matches!(kind, crate::preview::Kind::Model | crate::preview::Kind::Pcb | crate::preview::Kind::Table) {
-            ui.horizontal(|ui| {
-                if let Some(v) = &mut self.viewer {
-                    if theme::chip(ui, "−", false).clicked() {
-                        v.zoom = (v.zoom / 1.25).max(0.4);
+                if theme::icon_button(ui, ic::FOLDER_OPEN).on_hover_text("Показать в папке").clicked() {
+                    acts.push(Act::Reveal(path.clone()));
+                }
+                if list.len() > 1 {
+                    if theme::icon_button(ui, ic::RIGHT).on_hover_text("Следующий файл (→)").clicked() {
+                        step = 1;
                     }
-                    ui.label(egui::RichText::new(format!("{:.0}%", v.zoom * 100.0)).small().color(theme::TEXT_2));
-                    if theme::chip(ui, "+", false).clicked() {
+                    if theme::icon_button(ui, ic::LEFT).on_hover_text("Предыдущий файл (←)").clicked() {
+                        step = -1;
+                    }
+                }
+                if dirty {
+                    save = theme::primary_icon(ui, ic::SAVE, "Сохранить").on_hover_text("Ctrl+S · прежняя версия уходит в копии правок").clicked();
+                } else if !self.slicers.is_empty() && crate::slicer::accepts(&path) {
+                    if theme::primary_icon(ui, ic::PRINTER, "В слайсер").on_hover_text(format!("Открыть в {} (Shift+Enter)", self.slicers[0].name)).clicked() {
+                        acts.push(Act::Slice(vec![path.clone()], None));
+                    }
+                } else if theme::icon_text(ui, ic::OPEN, "Открыть").on_hover_text("В программе по умолчанию (Ctrl+Enter)").clicked() {
+                    acts.push(Act::Open(path.clone()));
+                }
+                if let (Kind::Text, Some(e)) = (kind, &self.editor) {
+                    if theme::icon_button(ui, ic::CODE).on_hover_text(format!("Открыть в {}", e.name)).clicked() {
+                        acts.push(Act::EditorAt(path.clone(), 0));
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let key = match kind {
+                Kind::Pdf => "PDF",
+                Kind::Model => "3D",
+                Kind::Image => "Фото",
+                Kind::Pcb => "KiCad",
+                Kind::Table | Kind::Doc => "Docs",
+                Kind::Text => "Код",
+            };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+            theme::tile(ui, rect, key, None);
+            let zoom = !matches!(kind, Kind::Model | Kind::Pcb | Kind::Table);
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width() - if zoom { 128.0 } else { 0.0 });
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(egui::Label::new(egui::RichText::new(&name).font(theme::semi(14.0))).truncate());
+                let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 16.0));
+                ui.add(egui::Label::new(egui::RichText::new(sub).small().color(theme::over_light(ui, at, theme::text_2()))).truncate());
+            });
+            if zoom {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let Some(v) = &mut self.viewer else { return };
+                    if theme::text_button(ui, "", "+").on_hover_text("Крупнее (Ctrl+колесо)").clicked() {
                         v.zoom = (v.zoom * 1.25).min(5.0);
                     }
-                    // Ctrl+колесо — масштаб
+                    if theme::text_button(ui, "", &format!("{:.0} %", v.zoom * 100.0)).on_hover_text("Вернуть 100 %").clicked() {
+                        v.zoom = 1.0;
+                    }
+                    if theme::text_button(ui, "", "−").on_hover_text("Мельче (Ctrl+колесо)").clicked() {
+                        v.zoom = (v.zoom / 1.25).max(0.4);
+                    }
                     let z = ui.input(|i| if i.modifiers.command { i.zoom_delta() } else { 1.0 });
                     if z != 1.0 {
                         v.zoom = (v.zoom * z).clamp(0.4, 5.0);
                     }
-                }
-            });
-        }
-        ui.add_space(6.0);
+                });
+            }
+        });
+        ui.add_space(4.0);
         if let (Some(v), Some(pdf)) = (&mut self.viewer, &self.pdf) {
             v.ui(ui, pdf);
         }
@@ -654,7 +852,7 @@ impl VerstakApp {
             self.width_override = if self.width_override.is_some() { None } else { Some(50) };
             self.apply_open_geometry(&ctx);
         }
-        if let Some(a) = act {
+        for a in acts {
             self.run_act(a);
         }
     }
@@ -671,160 +869,231 @@ impl VerstakApp {
             let (tx, rx) = mpsc::channel();
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(crate::convert::run(&conv, &files));
+                let _ = tx.send(crate::convert::run(&conv, &files).map(|v| (v, None)));
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
             });
             rx
         };
-        self.notify(format!("{label}…"), false);
-        self.jobs.push((label, rx));
+        self.jobs.push(Job { fail: label.clone(), label, rx, then: Then::Shelf, outs: Vec::new() });
+    }
+
+    /// Отправить в слайсер. `files` — любые форматы одной или нескольких деталей: что печатать, решает `slicer::plan`.
+    /// Модели КОМПАСа слайсер не читает — сначала КОМПАС сохраняет их в STL
+    fn slice(&mut self, files: Vec<PathBuf>, with: Option<usize>) {
+        // двойной щелчок по кнопке — не два слайсера
+        let again = self.sliced.as_ref().is_some_and(|(f, w, at)| *f == files && *w == with && at.elapsed() < Duration::from_millis(1500));
+        if again || self.outdated.is_some() {
+            return;
+        }
+        let Some(s) = self.slicers.get(with.unwrap_or(0)).cloned() else {
+            self.notify("Слайсер не найден. Укажи программу: Настройки → Основное → Слайсер", true);
+            return;
+        };
+        let plan = crate::slicer::plan(&files, crate::slicer::kompas_ready(), |f| self.files_near(f));
+        if plan.ready.is_empty() && plan.tasks.is_empty() && plan.behind.is_empty() {
+            self.notify(format!("{} не читает «{}». Сохрани деталь в STL или 3MF — она появится в «Свежем»", s.name, names(&files)), true);
+            return;
+        }
+        self.sliced = Some((files, with, Instant::now()));
+        if plan.behind.is_empty() {
+            self.print(s, plan);
+        } else {
+            self.outdated = Some((s, plan));
+        }
+    }
+
+    /// Всё решено: готовое — сразу в слайсер, модели — через КОМПАС
+    fn print(&mut self, s: crate::slicer::Slicer, plan: crate::slicer::Plan) {
+        for f in plan.ready.iter().chain(plan.tasks.iter().map(|t| &t.model)) {
+            self.recent.push(f);
+        }
+        if plan.tasks.is_empty() {
+            match crate::slicer::open(&s, &plan.ready) {
+                Ok(()) => self.notify(format!("Открываю в {}: {}", s.name, names(&plan.ready)), false),
+                Err(e) => self.notify(e, true),
+            }
+            return;
+        }
+        let models: Vec<PathBuf> = plan.tasks.iter().map(|t| t.model.clone()).collect();
+        self.start_export(format!("КОМПАС сохраняет STL: {}", names(&models)), plan.tasks, crate::kompas::Format::Stl, Then::Slice(s, plan.ready));
+    }
+
+    /// Сохранить модели КОМПАСа в STL или STEP — в папку export проекта и на полку
+    fn export(&mut self, models: Vec<PathBuf>, fmt: crate::kompas::Format) {
+        let label = format!("КОМПАС сохраняет {}: {}", fmt.ext().to_uppercase(), names(&models));
+        let tasks = models
+            .iter()
+            .map(|m| {
+                let near = self.files_near(m);
+                crate::kompas::Models::of(near.iter().map(|p| p.as_path())).task(m, crate::kompas::default_out(m, fmt))
+            })
+            .collect();
+        self.start_export(label, tasks, fmt, Then::Shelf);
+    }
+
+    fn start_export(&mut self, label: String, mut tasks: Vec<crate::kompas::Task>, fmt: crate::kompas::Format, then: Then) {
+        // эту же модель КОМПАС уже сохраняет
+        tasks.retain(|t| !self.jobs.iter().any(|j| j.outs.contains(&t.out)));
+        if tasks.is_empty() {
+            self.notify("Эту модель КОМПАС уже сохраняет — ещё несколько секунд", false);
+            return;
+        }
+        let outs = tasks.iter().map(|t| t.out.clone()).collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::kompas::export(&tasks, fmt));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.jobs.push(Job { fail: "Не вышло".into(), label, rx, then, outs });
+    }
+
+    fn project_of(&self, file: &Path) -> Option<&Project> {
+        self.projects.iter().filter(|p| file.starts_with(&p.path)).max_by_key(|p| p.path.components().count())
+    }
+
+    /// Путь для показа: внутри папки проектов — от неё
+    fn place(&self, p: &Path) -> String {
+        match p.strip_prefix(&self.cfg.projects_root) {
+            Ok(r) => r.to_string_lossy().replace('\\', " / "),
+            Err(_) => p.display().to_string(),
+        }
+    }
+
+    /// Файлы того же проекта: среди них ищем модель и её выгрузки. Отложенное (`_старое`, архив) — само по себе
+    fn files_near(&self, file: &Path) -> Vec<PathBuf> {
+        let own = || std::fs::read_dir(file.parent().unwrap_or(file)).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        match self.project_of(file) {
+            Some(p) if !p.files.iter().any(|f| f.old && f.path == file) => p.files.iter().filter(|f| !f.old).map(|f| f.path.clone()).collect(),
+            _ => own(),
+        }
+    }
+
+    /// Отдали наружу выгрузку, после которой модель поправили, — сказать об этом
+    fn warn_outdated(&mut self, files: &[PathBuf]) {
+        let old = files.iter().find_map(|f| {
+            let near = if crate::slicer::accepts(f) { self.files_near(f) } else { Vec::new() };
+            let own = crate::kompas::Models::of(near.iter().map(|p| p.as_path())).newer(f).map(crate::kompas::is_model)?;
+            Some((names(std::slice::from_ref(f)), own && crate::slicer::kompas_ready()))
+        });
+        if let Some((name, own)) = old {
+            let how = if own { "Кнопка «В слайсер» сохранит новый STL" } else { "Сохрани его заново из модели" };
+            self.notify(format!("«{name}» устарел: модель поправили после выгрузки. {how}"), true);
+        }
+    }
+
+    /// Вопрос перед слайсером: выгрузка есть, но модель с тех пор поправили
+    fn outdated_window(&mut self, ctx: &egui::Context) {
+        let Some((s, plan)) = &self.outdated else { return };
+        let ago = |p: &Path| {
+            let s = crate::safe::mtime(p).map(|t| crate::fresh::ago(t, SystemTime::now())).unwrap_or_default();
+            if s.ends_with("мин") || s.ends_with("дн") { s + " назад" } else { s }
+        };
+        let own = plan.behind.iter().all(|b| crate::kompas::is_model(&b.1.model));
+        let kompas = own && crate::slicer::kompas_ready();
+        // чужую модель Верстак не выгрузит, но откроет её в своей программе
+        let source = (!own && plan.behind.len() == 1).then(|| plan.behind[0].1.model.clone());
+        let (mut renew, mut as_is, mut edit) = (false, false, false);
+        let open = theme::dialog(ctx, if plan.behind.len() > 1 { "Модели новее выгрузок" } else { "Модель новее выгрузки" }, 440.0, None, |ui| {
+            for (file, task) in plan.behind.iter().take(6) {
+                ui.add(egui::Label::new(egui::RichText::new(names(std::slice::from_ref(file))).font(theme::semi(14.0))).truncate());
+                theme::hint(ui, &format!("Выгрузка: {} · модель: {}", ago(file), ago(&task.model)));
+                theme::hint(ui, &self.place(&task.model));
+                ui.add_space(6.0);
+            }
+            if plan.behind.len() > 6 {
+                theme::hint(ui, &format!("И ещё {}", plan.behind.len() - 6));
+            }
+            theme::hint(ui, match (own, kompas) {
+                (_, true) => "Новый STL сохранит КОМПАС — это несколько секунд. Прежний останется в копиях правок.",
+                (true, _) => "КОМПАС-3D на этом компьютере не найден, поэтому сделать новый STL нечем.",
+                _ => "Сохрани деталь из модели заново — новая выгрузка сразу появится в «Свежем». Или открой прежнюю.",
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if kompas {
+                    renew = theme::primary_button(ui, "Сохранить новый и открыть").clicked();
+                } else if let Some(m) = &source {
+                    edit = theme::primary_button(ui, "Открыть модель").on_hover_text(self.place(m)).clicked();
+                }
+                as_is = theme::ghost_button(ui, "Открыть как есть").on_hover_text(format!("Прежняя версия откроется в {}", s.name)).clicked();
+            });
+        });
+        let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
+        let enter = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.events.iter().any(enter));
+        renew |= kompas && enter;
+        edit |= source.is_some() && enter;
+        if !(open && !renew && !as_is && !edit) {
+            let Some((s, mut plan)) = self.outdated.take() else { return };
+            if let Some(m) = source.filter(|_| edit) {
+                self.run_act(Act::Open(m));
+                return;
+            }
+            for (file, task) in std::mem::take(&mut plan.behind) {
+                if renew { plan.tasks.push(task) } else { plan.ready.push(file) }
+            }
+            if renew || as_is {
+                self.print(s, plan);
+            }
+        }
     }
 
     fn poll_jobs(&mut self) {
         let mut done = Vec::new();
-        self.jobs.retain(|(label, rx)| match rx.try_recv() {
-            Ok(r) => {
-                done.push((label.clone(), r));
-                false
+        let mut i = 0;
+        while i < self.jobs.len() {
+            match self.jobs[i].rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => i += 1,
+                r => done.push((self.jobs.remove(i), r.unwrap_or_else(|_| Err("работа прервалась".into())))),
             }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                done.push((label.clone(), Err("конвертация прервалась".into())));
-                false
-            }
-        });
-        for (label, r) in done {
-            match r {
-                Ok(files) => {
-                    let where_ = files.first().and_then(|f| f.parent()).and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-                    let n = self.shelf.add(files.clone());
-                    self.notify(format!("Готово: {} файл(ов) в «{where_}», на полке +{n}", files.len()), false);
+        }
+        for (job, r) in done {
+            match (r, job.then) {
+                (Ok((files, failed)), Then::Shelf) => {
+                    let dir = files.first().and_then(|f| f.parent()).and_then(|d| d.file_name()).map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                    self.shelf.add(files.clone());
+                    let made = format!("Готово: {} — в папке «{dir}» и на полке", names(&files));
+                    match failed {
+                        None => self.notify(made, false),
+                        Some(e) => self.notify(format!("{made}. Не вышло: {e}"), true),
+                    }
                     self.rescan();
                 }
-                Err(e) => self.notify(format!("{label}: {e}"), true),
-            }
-        }
-    }
-
-    /// Меню по правому клику на файле: в папке + доступные конвертации
-    fn file_menu(resp: &egui::Response, path: &std::path::Path, acts: &mut Vec<Act>) {
-        resp.context_menu(|ui| {
-            if ui.button("Показать в папке").clicked() {
-                acts.push(Act::Reveal(path.to_path_buf()));
-                ui.close();
-            }
-            if ui.button("Открыть в программе").clicked() {
-                acts.push(Act::Open(path.to_path_buf()));
-                ui.close();
-            }
-            let opts = crate::convert::options_for(path);
-            if !opts.is_empty() {
-                ui.separator();
-                ui.label(egui::RichText::new("Конвертировать").small().color(theme::TEXT_2));
-                for c in opts {
-                    if ui.button(c.label()).clicked() {
-                        acts.push(Act::Convert(c, vec![path.to_path_buf()]));
-                        ui.close();
+                (Ok((mut files, failed)), Then::Slice(s, ready)) => {
+                    let made = names(&files);
+                    files.extend(ready);
+                    match (crate::slicer::open(&s, &files), failed) {
+                        (Ok(()), None) => self.notify(format!("Сохранено: {made}. Открываю в {}", s.name), false),
+                        (Ok(()), Some(e)) => self.notify(format!("Открываю в {} то, что получилось. Не вышло: {e}", s.name), true),
+                        (Err(e), _) => self.notify(e, true),
                     }
+                    self.rescan();
+                }
+                (Err(e), then) => {
+                    // готовое открываем в любом случае
+                    let opened = match then {
+                        Then::Slice(s, ready) if !ready.is_empty() && crate::slicer::open(&s, &ready).is_ok() => format!(". Остальное открыто: {}", names(&ready)),
+                        _ => String::new(),
+                    };
+                    self.notify(format!("{}: {e}{opened}", job.fail), true)
                 }
             }
-        });
-    }
-
-    /// Перестроить индекс содержимого (после каждого сканирования проектов)
-    fn start_indexing(&mut self) {
-        self.docs.clear();
-        self.index_mem = 0;
-        self.hits_key = (String::new(), usize::MAX);
-        self.pdf_owner.clear();
-        let projects: Vec<(PathBuf, String)> = self.projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
-        // PDF — в поток PDFium (он же рисует просмотр, но просмотр у него в приоритете)
-        if let Some(pdf) = &self.pdf {
-            for p in &self.projects {
-                for f in p.files.iter().filter(|f| f.kind == "PDF") {
-                    if self.pdf_owner.insert(f.path.clone(), p.name.clone()).is_none() {
-                        pdf.extract(f.path.clone());
-                    }
-                }
-            }
-        }
-        // текст и исходники — отдельным потоком, пачками
-        let (tx, rx) = mpsc::channel();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            for (root, name) in projects {
-                let mut batch = Vec::new();
-                for f in crate::index::text_files(&root, 3000) {
-                    if let Some(t) = crate::index::read_text(&f) {
-                        batch.push(crate::index::Doc::new(f, name.clone(), None, t));
-                    }
-                    if batch.len() >= 200 && tx.send(std::mem::take(&mut batch)).is_err() {
-                        return; // начали новое индексирование — этот поток больше не нужен
-                    }
-                }
-                if !batch.is_empty() && tx.send(batch).is_err() {
-                    return;
-                }
-                if let Some(c) = &ctx {
-                    c.request_repaint();
-                }
-            }
-        });
-        self.index_rx = Some(rx);
-    }
-
-    /// Ограничение памяти под индекс (~300 МБ текста)
-    fn add_docs(&mut self, docs: Vec<crate::index::Doc>) {
-        for d in docs {
-            if self.index_mem > 300 * 1024 * 1024 {
-                break;
-            }
-            self.index_mem += d.size();
-            self.docs.push(d);
         }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.index_rx {
-            let mut got = Vec::new();
-            loop {
-                match rx.try_recv() {
-                    Ok(b) => got.push(b),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.index_rx = None;
-                        break;
-                    }
-                }
-            }
-            for b in got {
-                self.add_docs(b);
-            }
-            if self.index_rx.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(300));
-            }
+        if self.index.poll() {
+            ctx.request_repaint_after(Duration::from_millis(300));
         }
-        let mut resps = Vec::new();
-        if let Some(pdf) = &self.pdf {
-            while let Some(r) = pdf.try_recv() {
-                resps.push(r);
-            }
-        }
+        self.thumbs.borrow_mut().poll(ctx);
+        let resps: Vec<_> = self.pdf.iter().flat_map(|pdf| std::iter::from_fn(|| pdf.try_recv())).collect();
         for r in resps {
             match r {
-                crate::preview::PdfResp::Text { path, pages } => {
-                    if let Some(project) = self.pdf_owner.remove(&path) {
-                        let docs = pages
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(_, t)| !t.trim().is_empty())
-                            .map(|(i, t)| crate::index::Doc::new(path.clone(), project.clone(), Some(i), t))
-                            .collect();
-                        self.add_docs(docs);
-                    }
-                }
+                crate::preview::PdfResp::Text { path, pages } => self.index.pdf_text(path, pages),
                 other => {
                     if let Some(v) = &mut self.viewer {
                         v.on_pdf(other, ctx);
@@ -840,6 +1109,39 @@ impl VerstakApp {
             self.cfg.welcome_seen = true;
             let _ = self.cfg.save();
         }
+        if !self.cfg.work_asked {
+            self.cfg.work_asked = true;
+            let _ = self.cfg.save();
+        }
+        if self.make_default_root() {
+            self.watch_folders();
+            self.rescan();
+        }
+    }
+
+    /// Новый компьютер: стандартную папку проектов просто создаём. Выбранную самим и пропавшую — нет, о ней спросим
+    fn make_default_root(&self) -> bool {
+        let root = &self.cfg.projects_root;
+        !root.exists() && *root == config::first_root() && std::fs::create_dir_all(root).is_ok()
+    }
+
+    /// Выбрать папку проектов прямо из знакомства или с пустого экрана
+    fn pick_root(&mut self) {
+        if let Some(p) = crate::platform::pick_folder("Папка проектов", &self.cfg.projects_root) {
+            self.set_root(p);
+        }
+    }
+
+    fn set_root(&mut self, root: PathBuf) {
+        let root: PathBuf = root.components().collect();
+        self.settings_root_text = root.display().to_string();
+        self.cfg.projects_root = root;
+        if let Err(e) = self.cfg.save() {
+            self.notify(format!("Не удалось сохранить настройки: {e}"), true);
+        }
+        self.group_filter = None;
+        self.watch_folders();
+        self.rescan();
     }
 
     /// Отпустить глобальные клавиши (пока открыты настройки — чтобы их можно было переназначить)
@@ -892,11 +1194,16 @@ impl VerstakApp {
         let res = match act {
             Act::Open(p) => {
                 self.recent.push(&p);
-                actions::open_path(&p)
+                let r = actions::open_path(&p);
+                self.warn_outdated(&[p]);
+                r
             }
             Act::Editor(p) => {
                 self.recent.push(&p);
-                actions::open_in_editor(&self.cfg.editor_cmd, &p)
+                match &self.editor {
+                    Some(e) => actions::open_in_editor(&e.cmd, &p),
+                    None => actions::open_path(&p),
+                }
             }
             Act::Terminal(p) => actions::open_terminal(&p),
             Act::Reveal(p) => actions::reveal(&p),
@@ -934,14 +1241,28 @@ impl VerstakApp {
             }
             Act::EditorAt(p, line) => {
                 self.recent.push(&p);
-                actions::open_in_editor_at(&self.cfg.editor_cmd, &p, line)
+                // вместе с проектом: без папки редактор не видит ни соседних файлов, ни настроек
+                let own = self.projects.iter().filter(|x| !x.holds_projects && p.starts_with(&x.path)).max_by_key(|x| x.path.as_os_str().len());
+                let folder = own.and_then(|x| project::code_root(x, &p));
+                match &self.editor {
+                    Some(e) => actions::open_in_editor_at(&e.cmd, folder.as_deref(), &p, line),
+                    None => actions::open_path(&p),
+                }
             }
             Act::Convert(conv, files) => {
                 self.start_convert(conv, files);
                 Ok(())
             }
+            Act::Export(models, fmt) => {
+                self.export(models, fmt);
+                Ok(())
+            }
             Act::GitSave(dir) => {
                 self.github.open_save(dir);
+                Ok(())
+            }
+            Act::GitAdd(dir) => {
+                self.github.open_add(&self.cfg.projects_root, dir);
                 Ok(())
             }
             Act::NewFile(dir, kind) => {
@@ -952,8 +1273,65 @@ impl VerstakApp {
                 self.open_new_project(None);
                 Ok(())
             }
-            Act::Settings => {
-                self.open_settings(Some(SetTab::Main));
+            Act::PickRoot => {
+                self.pick_root();
+                Ok(())
+            }
+            Act::Slice(files, with) => {
+                self.slice(files, with);
+                Ok(())
+            }
+            Act::CopyFiles(files) => match self.clipboard.as_mut().map(|c| c.set().file_list(&files)) {
+                Some(Ok(())) => {
+                    self.notify(format!("Скопировано: {} — вставь Ctrl+V", names(&files)), false);
+                    Ok(())
+                }
+                _ => Err("Не удалось записать в буфер обмена".into()),
+            },
+            Act::CopyPath(p) => {
+                self.copy_text(&p.display().to_string());
+                Ok(())
+            }
+            Act::Shelf(files) => {
+                let n = self.shelf.add(files);
+                self.notify(format!("На полке +{n}"), false);
+                Ok(())
+            }
+            Act::Unshelf(p) => {
+                self.shelf.remove(&p);
+                Ok(())
+            }
+            Act::ShelfClear => {
+                self.shelf.clear();
+                Ok(())
+            }
+            Act::ShelfTo(p, copy) => {
+                self.shelf_to_project(&p, copy);
+                Ok(())
+            }
+            Act::CopyText(t) => {
+                self.copy_text(&t);
+                Ok(())
+            }
+            Act::AddSnippet(key, text) => {
+                self.snippets.items.push(crate::shelf::Snippet { key, text });
+                self.snippets.save();
+                Ok(())
+            }
+            Act::DelSnippet(i) => {
+                if i < self.snippets.items.len() {
+                    self.snippets.items.remove(i);
+                    self.snippets.save();
+                }
+                Ok(())
+            }
+            Act::Drag(files) => {
+                self.start_drag_out(files.clone());
+                self.warn_outdated(&files);
+                Ok(())
+            }
+            view => {
+                self.view_act(view);
                 Ok(())
             }
         };
@@ -962,11 +1340,13 @@ impl VerstakApp {
         }
     }
 
-    /// Стекло Windows (размытие/акрил/Mica) под прозрачными частями окна
+    /// Стекло Windows (размытие/акрил/Mica) — только у обычного окна: у панели Windows размывала бы
+    /// весь прямоугольник окна вместе с прозрачными полями и углами
     fn apply_effect(&mut self) {
         if let Some(w) = self.window {
-            if let Err(e) = crate::platform::apply_effect(w, &self.cfg.effect) {
-                if self.cfg.effect != "none" && cfg!(windows) {
+            let effect = if self.cfg.dock_right { "none" } else { self.cfg.effect.as_str() };
+            if let Err(e) = crate::platform::apply_effect(w, effect, theme::cur().light) {
+                if effect != "none" && cfg!(windows) {
                     self.notify(format!("Эффект «{}» не поддерживается этой Windows: {e}", self.cfg.effect), true);
                 }
             }
@@ -975,20 +1355,75 @@ impl VerstakApp {
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
+        // панель спрятана — об ошибке напомнит точка на язычке
+        self.news |= error && self.cfg.dock_right && self.drawer == Drawer::Closed;
     }
 
-    /// Сканирование в фоне, чтобы окно не подвисало на больших папках.
     fn rescan(&mut self) {
+        self.scan(true);
+    }
+
+    /// Сканирование в фоне, чтобы окно не подвисало на больших папках. `git` — заодно спросить git о правках
+    fn scan(&mut self, git: bool) {
         let root = self.cfg.projects_root.clone();
         self.last_scan = Some(Instant::now());
-        self.github.refresh(&root, true);
+        self.changed = None;
+        self.github.refresh(&root, git);
+        let places = self.places_dirs();
+        let (ctx, moves) = (self.ctx.clone(), self.moves.clone());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let projects = project::scan(&root, 4);
-            let groups = project::list_groups(&root);
-            let _ = tx.send((projects, groups));
+            let mut places: Vec<Project> = places.iter().filter_map(|(name, d)| project::scan_place(d, name, &root)).collect();
+            let mut projects = project::scan(&root, 4);
+            project::apply_moves(&mut projects, &moves);
+            project::apply_moves(&mut places, &moves);
+            // проект прямо в папке проектов — не группа: в него новые проекты не кладут
+            let mut groups = project::list_groups(&root);
+            groups.retain(|g| !projects.iter().any(|p| p.rel == *g && !p.holds_projects));
+            let _ = tx.send(Scan { projects, groups, places });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         });
         self.scan_rx = Some(rx);
+    }
+
+    /// Что показывать на главном экране
+    fn view_act(&mut self, a: Act) {
+        match a {
+            Act::ShowRecent(on) => {
+                self.home.set_recent(on);
+                self.sel = 0;
+            }
+            Act::MoreFresh(n) => self.home.show_fresh(n),
+            Act::Fold(dir, folded) => self.home.fold(dir, folded),
+            Act::More(dir, n) => self.home.show_more(dir, n),
+            Act::Expand(p) => self.home.expand(p),
+            Act::Goto(p) => {
+                self.search.clear();
+                self.sel = 0;
+                self.home.go_to(p);
+            }
+            Act::View(id) => {
+                self.cfg.view = id.into();
+                if let Err(e) = self.cfg.save() {
+                    self.notify(e, true);
+                }
+            }
+            Act::Sort(id) => {
+                self.cfg.sort = id.into();
+                if let Err(e) = self.cfg.save() {
+                    self.notify(e, true);
+                }
+            }
+            Act::DropFilters => {
+                self.drop_filters();
+                if !self.search.trim().is_empty() {
+                    self.status_filter = StatusFilter::All; // искали и не нашли — значит, показать и архив
+                }
+            }
+            _ => {}
+        }
     }
 
     fn reload_templates(&mut self) {
@@ -1000,47 +1435,11 @@ impl VerstakApp {
         }
     }
 
-    fn visible(&self) -> Vec<usize> {
-        let q = self.search.trim().to_lowercase();
-        let words: Vec<&str> = q.split_whitespace().collect();
-        self.projects
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| match &self.group_filter {
-                Some(g) => &p.group == g,
-                None => true,
-            })
-            .filter(|(_, p)| match self.status_filter {
-                StatusFilter::Current => p.meta.status != Status::Archive,
-                StatusFilter::All => true,
-                StatusFilter::Only(s) => p.meta.status == s,
-            })
-            .filter(|(_, p)| {
-                let cat = CATEGORIES[self.category.min(CATEGORIES.len() - 1)].1;
-                cat.is_empty() || p.kinds.iter().any(|k| cat.contains(k))
-            })
-            .filter(|(_, p)| {
-                if words.is_empty() {
-                    return true;
-                }
-                // ищем и по именам файлов внутри: «stl», «qr», «корпус»…
-                let mut hay = format!(
-                    "{} {} {} {} {}",
-                    p.name, p.rel, p.kinds.join(" "), p.meta.client, p.meta.mcu
-                );
-                for f in &p.files {
-                    hay.push(' ');
-                    hay.push_str(&f.rel);
-                }
-                let hay = hay.to_lowercase();
-                words.iter().all(|w| hay.contains(w))
-            })
-            .map(|(i, _)| i)
-            .collect::<Vec<_>>()
-            .tap_sort(&self.projects, self.sort)
-    }
-
     fn set_status(&mut self, idx: usize, status: Status) {
+        if self.projects[idx].holds_projects {
+            // со статусом папка сама стала бы проектом, и проекты внутри неё пропали бы из списка
+            return self.notify("Это папка с проектами — статус ставится проектам внутри неё", true);
+        }
         let p = &mut self.projects[idx];
         let mut meta: Meta = p.meta.clone();
         if meta.name.is_empty() {
@@ -1057,165 +1456,6 @@ impl VerstakApp {
     }
 
     // ------------------------------------------------------------ панели
-
-    fn top_bar(&mut self, ui: &mut egui::Ui, compact: bool) {
-        // узкая панель: кнопки уходят во вторую строку, иначе налезают на название
-        let two_rows = ui.available_width() < 590.0;
-        let secondary = |this: &mut Self, ui: &mut egui::Ui| {
-            let usb_label = match this.usb.fraction() {
-                Some(f) => format!("Флешка {:.0}%", f * 100.0),
-                None => "Флешка".to_string(),
-            };
-            // в строке справа налево кнопки рисуются в обратном порядке
-            let order: [u8; 3] = if two_rows { [0, 1, 2] } else { [2, 1, 0] };
-            for b in order {
-                match b {
-                    0 => {
-                        if theme::ghost_button(ui, "GitHub").on_hover_text("Версии проектов и загрузка на GitHub (приватно)").clicked() {
-                            this.github.show();
-                        }
-                    }
-                    1 => {
-                        if theme::ghost_button(ui, "Настройки").on_hover_text("Папка проектов, цвет, клавиши, автозапуск").clicked() {
-                            this.open_settings(None);
-                        }
-                    }
-                    _ => {
-                        if theme::ghost_button(ui, &usb_label).on_hover_text("Выгрузить все проекты на флешку с паролем или загрузить обратно").clicked() {
-                            this.usb.show(false);
-                        }
-                    }
-                }
-            }
-        };
-        // строка 1: название и кнопки
-        ui.horizontal(|ui| {
-            theme::logo(ui);
-            ui.heading("Верстак");
-            if theme::ghost_button(ui, "?").on_hover_text("Что умеет Верстак и все клавиши").clicked() {
-                self.help.show_features();
-            }
-            if self.scan_rx.is_some() || !self.jobs.is_empty() {
-                ui.spinner();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, "+ Проект").on_hover_text("Новый проект по шаблону (Ctrl+N)").clicked() {
-                    self.open_new_project(None);
-                }
-                if !two_rows {
-                    secondary(self, ui);
-                }
-            });
-        });
-        if two_rows {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| secondary(self, ui));
-        }
-        // вышла новая версия — отдельной строкой, чтобы не теснить кнопки
-        if let Some(rel) = self.update.available.clone() {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let label = if self.update.downloading() { "Скачиваю обновление…".to_string() } else { format!("Обновить до {}", rel.version) };
-                if theme::chip(ui, &label, true).on_hover_text("Скачать и поставить новую версию с GitHub. Настройки и проекты сохранятся").clicked() {
-                    if let Some((m, e)) = self.update.install() {
-                        self.notify(m, e);
-                    }
-                }
-                if ui.add(egui::Button::new(egui::RichText::new("Что нового").size(12.0).color(theme::TEXT_2)).frame(false)).clicked() {
-                    let _ = actions::open_path(std::path::Path::new(&rel.page));
-                }
-            });
-        }
-        ui.add_space(4.0);
-        // строка 2: поиск во всю ширину (ищет и по именам файлов)
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Поиск: проект, папка, файл…  (Ctrl+F)")
-                .margin(egui::vec2(10.0, 6.0))
-                .desired_width(f32::INFINITY),
-        );
-        if self.focus_search || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-            search.request_focus();
-            self.focus_search = false;
-        }
-        if search.changed() {
-            self.sel = 0; // новый запрос — выбор с первого результата
-        }
-        // строка 3: фильтры (в просмотре не нужны)
-        if self.viewer.is_some() {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("status_filter")
-                .width(110.0)
-                .selected_text(match self.status_filter {
-                    StatusFilter::Current => "Текущие".to_string(),
-                    StatusFilter::All => "Все".to_string(),
-                    StatusFilter::Only(s) => s.label().to_string(),
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.status_filter, StatusFilter::Current, "Текущие (без архива)");
-                    ui.selectable_value(&mut self.status_filter, StatusFilter::All, "Все, с архивом");
-                    for s in Status::ALL {
-                        ui.selectable_value(&mut self.status_filter, StatusFilter::Only(s), s.label());
-                    }
-                });
-            egui::ComboBox::from_id_salt("sort")
-                .width(100.0)
-                .selected_text(if self.sort == SortMode::Folders { "По папкам" } else { "Недавние" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sort, SortMode::Folders, "По папкам");
-                    ui.selectable_value(&mut self.sort, SortMode::Recent, "Недавние");
-                });
-            if compact {
-                // в узком окне вместо боковой панели — выпадающий список папок
-                let cur = self.group_filter.clone().unwrap_or_else(|| "Все папки".into());
-                egui::ComboBox::from_id_salt("group_filter").width(130.0).selected_text(cur).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.group_filter, None, "Все папки");
-                    for g in self.groups.clone() {
-                        let n = self.projects.iter().filter(|p| p.group == g).count();
-                        let label = if n > 0 { format!("{g}  ({n})") } else { g.clone() };
-                        ui.selectable_value(&mut self.group_filter, Some(g), label);
-                    }
-                });
-            }
-        });
-    }
-
-    fn tabs_row(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let shelf = format!("Полка  {}", self.shelf.items.len());
-            let clip = format!("Буфер  {}", self.clips.len());
-            for (t, label) in [(Tab::Projects, "Проекты"), (Tab::Shelf, shelf.as_str()), (Tab::Clip, clip.as_str())] {
-                if theme::chip(ui, label, self.tab == t).clicked() {
-                    self.tab = t;
-                    self.sel = 0;
-                }
-            }
-        });
-    }
-
-    fn chips_row(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (i, (name, kinds)) in CATEGORIES.iter().enumerate() {
-                let n = if kinds.is_empty() {
-                    self.projects.len()
-                } else {
-                    self.projects.iter().filter(|p| p.kinds.iter().any(|k| kinds.contains(k))).count()
-                };
-                if n == 0 && i != 0 {
-                    continue;
-                }
-                if theme::chip(ui, &format!("{name}  {n}"), self.category == i).clicked() {
-                    self.category = i;
-                }
-            }
-        });
-    }
 
     /// Геометрия выдвижной панели в точках экрана.
     fn drawer_geo(&self, ctx: &egui::Context) -> Option<DrawerGeo> {
@@ -1239,9 +1479,32 @@ impl VerstakApp {
         if self.drawer != Drawer::Closed {
             return;
         }
-        // кнопки «Обновить» нет: список освежается сам, когда панель выезжает (и по F5)
-        if self.last_scan.is_none_or(|t| t.elapsed().as_secs() > 20) && self.scan_rx.is_none() {
+        // список освежается сам: при изменениях на диске, при открытии панели и по F5
+        if (self.changed.is_some() || self.last_scan.is_none_or(|t| t.elapsed().as_secs() > 20)) && self.scan_rx.is_none() {
             self.rescan();
+        }
+        self.news = false;
+        if let Some(t) = self.toast.as_mut().filter(|t| t.error) {
+            t.at = Instant::now(); // ошибка случилась при спрятанной панели — её увидят только сейчас
+        }
+        self.home.by_keys = false;
+        self.active = false; // перечитать «Эффекты анимации»
+        self.sel = 0;
+        // вернулся через минуту — это новое дело: начинаем со «Свежего», а не с прошлого поиска
+        if let Some(away) = self.closed_at.take().map(|t| t.elapsed().as_secs()) {
+            if away > 600 && !self.viewer_dirty() {
+                if let Some(v) = self.viewer.take() {
+                    v.close(self.gl.as_ref());
+                }
+                self.width_override = None;
+            }
+            if away > 60 && self.viewer.is_none() {
+                self.search.clear();
+                self.tab = Tab::Projects;
+                self.drop_filters();
+                self.sel = 0;
+                self.home.reset();
+            }
         }
         let Some(g) = self.drawer_geo(ctx) else { return };
         // окно сразу нужного размера, но спрятано за краем; дальше двигаем только позицию
@@ -1260,6 +1523,10 @@ impl VerstakApp {
     fn drawer_close(&mut self, ctx: &egui::Context) {
         if matches!(self.drawer, Drawer::Open | Drawer::Opening) {
             self.drawer = Drawer::Closing;
+            // обычное сообщение уже видели; только что появившаяся ошибка подождёт: о ней напомнит точка на язычке
+            self.toast = self.toast.take().filter(|t| t.error && t.at.elapsed() < Duration::from_secs(4));
+            self.news |= self.toast.is_some();
+            self.closed_at = Some(Instant::now());
             self.anim_start = Instant::now();
             ctx.request_repaint();
         }
@@ -1277,6 +1544,22 @@ impl VerstakApp {
         }
     }
 
+    /// Ctrl+Alt+V — сразу вкладка «Буфер», даже если открыт файл, а окно свёрнуто
+    fn show_clip(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some() {
+            self.request_leave(Leave::Close); // до выезда: без просмотра панель может быть уже
+        }
+        if !self.cfg.dock_right {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if matches!(self.drawer, Drawer::Closed | Drawer::Closing) {
+            self.drawer_toggle(ctx);
+        }
+        self.tab = Tab::Clip;
+        self.sel = 0;
+        self.home.by_keys = true;
+    }
+
     /// Каждый кадр: анимация выезда/заезда и свёрнутое состояние (только язычок).
     fn drawer_logic(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Cmd;
@@ -1284,12 +1567,11 @@ impl VerstakApp {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         };
-        let t = (self.anim_start.elapsed().as_secs_f32() / ANIM_SECS).min(1.0);
+        let t = if theme::motion::calm() { 1.0 } else { (self.anim_start.elapsed().as_secs_f32() / ANIM_SECS).min(1.0) };
         let ease = 1.0 - (1.0 - t).powi(3); // плавное замедление в конце
         match self.drawer {
             Drawer::Closed => {
                 if self.geom_dirty {
-                    ctx.send_viewport_cmd(Cmd::Decorations(false));
                     ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                     ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(TAB_W, TAB_H)));
                     ctx.send_viewport_cmd(Cmd::InnerSize(egui::vec2(TAB_W, TAB_H)));
@@ -1338,7 +1620,7 @@ impl VerstakApp {
                     self.seen_focus = true;
                 }
                 // открыт диалог — не прятать панель, даже если фокус ушёл (например, в окно выбора папки)
-                let busy = self.new_open || self.settings_open || self.help.is_open() || self.usb.open || self.github.open || self.leave.is_some();
+                let busy = self.dialog_open();
                 let settled = self.anim_start.elapsed() > Duration::from_millis(300);
                 if self.cfg.hide_on_blur && !busy && settled && self.seen_focus && focused == Some(false) {
                     self.drawer_close(ctx);
@@ -1356,8 +1638,7 @@ impl VerstakApp {
         }
     }
 
-    /// Язычок: в свёрнутом виде — всё окно, в раскрытом — на левой кромке панели.
-    /// Графитовая «капсула» с тонким шевроном, при наведении — синяя.
+    /// Язычок: в свёрнутом виде — всё окно, в раскрытом — ручка на левой кромке панели
     fn draw_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
@@ -1366,18 +1647,16 @@ impl VerstakApp {
         let rect = if self.drawer == Drawer::Closed && full.height() <= TAB_H + 2.0 {
             full
         } else {
-            let top = self
-                .drawer_geo(&ctx)
-                .map(|g| g.tab_top - g.area.top())
-                .unwrap_or(full.top());
-            egui::Rect::from_min_size(egui::pos2(full.left(), full.top() + top), egui::vec2(TAB_W, TAB_H))
+            let top = self.drawer_geo(&ctx).map(|g| g.tab_top - g.area.top()).unwrap_or(full.top());
+            let r = egui::Rect::from_min_size(egui::pos2(full.left(), full.top() + top), egui::vec2(TAB_W, TAB_H));
+            // у плавающей панели скруглены углы — ручка держится за её прямую часть
+            let span = (full.top() + INSET + theme::R_PANEL, full.bottom() - INSET - theme::R_PANEL - TAB_H);
+            if self.drawer == Drawer::Closed { r } else { r.translate(egui::vec2(0.0, r.top().clamp(span.0, span.1.max(span.0)) - r.top())) }
         };
-        let resp = ui
-            .interact(rect, ui.scope_id().with("drawer_tab"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = ui.interact(rect, ui.scope_id().with("drawer_tab"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let hover = ctx.animate_bool(resp.id, resp.hovered());
         let pointing_left = matches!(self.drawer, Drawer::Closed | Drawer::Closing);
-        theme::paint_tab(ui.painter(), rect, hover, pointing_left);
+        theme::paint_tab(ui.painter(), rect, hover, pointing_left, self.news || self.viewer_dirty());
         if resp.clicked() {
             self.drawer_toggle(&ctx);
         }
@@ -1388,6 +1667,69 @@ impl VerstakApp {
         }
     }
 
+    /// Открыт какой-нибудь диалог: панель не прячем, список под ним не трогаем
+    fn dialog_open(&self) -> bool {
+        self.new_open
+            || self.settings_open
+            || self.leave.is_some()
+            || self.outdated.is_some()
+            || self.new_file.is_some()
+            || self.rename.is_some()
+            || self.usb.open
+            || self.github.open
+            || self.help.is_open()
+    }
+
+    /// Начатая работа, которую нельзя оборвать: недописанная флешка, отправка на GitHub, КОМПАС с открытой моделью
+    fn working(&self) -> Option<String> {
+        if self.usb.busy() {
+            Some("идёт работа с флешкой".into())
+        } else if self.github.busy() {
+            Some("идёт работа с GitHub".into())
+        } else {
+            self.jobs.first().map(|j| j.label.clone())
+        }
+    }
+
+    /// Предупредить Windows, что выключать компьютер рано: правки не сохранены или работа не закончена
+    fn hold_shutdown(&mut self) {
+        let dirty = self.viewer.as_ref().filter(|v| v.dirty()).and_then(|v| v.path.file_name()).map(|n| format!("не сохранены правки в файле «{}»", n.to_string_lossy()));
+        let why = dirty.or_else(|| self.working());
+        if why != self.hold {
+            if let Some(w) = self.window {
+                crate::platform::hold_shutdown(w, why.as_deref());
+            }
+            self.hold = why;
+        }
+    }
+
+    /// Выйти совсем: сначала закончить начатое и спросить о правках
+    fn quit(&mut self) {
+        match self.working() {
+            Some(what) => {
+                self.notify(format!("Пока не выйти: {what}. Дождись окончания"), true);
+                if self.usb.busy() {
+                    self.usb.show(false); // там же можно отменить
+                }
+            }
+            None => self.request_leave(Leave::Quit),
+        }
+    }
+
+    /// Нажали «Обновить», а когда скачалось — «Поставить обновление»
+    fn install_update(&mut self) {
+        if !self.update.ready() {
+            if let Some((m, e)) = self.update.download() {
+                self.notify(m, e);
+            }
+            return;
+        }
+        match self.working() {
+            Some(what) => self.notify(format!("Обновление подождёт: {what}"), false),
+            None => self.request_leave(Leave::Update),
+        }
+    }
+
     /// Переключение между выдвижной панелью и обычным окном (из настроек).
     fn apply_mode(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Cmd;
@@ -1395,10 +1737,13 @@ impl VerstakApp {
             crate::platform::set_plain_frame(w, self.cfg.dock_right);
         }
         if self.cfg.dock_right {
+            ctx.send_viewport_cmd(Cmd::Decorations(false));
             ctx.send_viewport_cmd(Cmd::Resizable(false));
             self.drawer = Drawer::Closed;
             self.geom_dirty = true;
+            self.apply_effect();
         } else {
+            self.apply_effect();
             ctx.send_viewport_cmd(Cmd::Resizable(true));
             ctx.send_viewport_cmd(Cmd::Decorations(true));
             ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(380.0, 360.0)));
@@ -1416,747 +1761,20 @@ impl VerstakApp {
     fn open_new_project(&mut self, group: Option<String>) {
         self.reload_templates();
         self.np = NewProject {
-            date_prefix: true,
+            date_prefix: self.cfg.date_prefix,
             group: group.or_else(|| self.group_filter.clone()).unwrap_or_default(),
             ..Default::default()
         };
+        // каждый обычно делает проекты одного рода: прошлый шаблон — первым. Ещё не было или занятие сменилось — первый из своих
+        let own = templates::grouped(&self.templates, self.works, false);
+        let last = own.iter().flat_map(|g| g.1.iter().copied()).find(|&i| self.templates[i].id == self.cfg.template);
+        let main = self.works.main(&self.projects).map_or("", Work::name);
+        let first = own.iter().find(|g| g.0 == main).or(own.first()).and_then(|g| g.1.first().copied());
+        self.tpl_idx = last.or(first).unwrap_or(0);
+        self.tpl_all = false;
+        self.has_git = crate::git::git_exe().is_some();
         self.new_open = true;
         self.focus_name = true;
-    }
-
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Папки").strong());
-        ui.add_space(4.0);
-        let total = self.projects.len();
-        if ui
-            .selectable_label(self.group_filter.is_none(), format!("Все проекты  ({total})"))
-            .clicked()
-        {
-            self.group_filter = None;
-        }
-        ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let groups = self.groups.clone();
-            for g in groups {
-                let n = self.projects.iter().filter(|p| p.group == g).count();
-                let selected = self.group_filter.as_deref() == Some(g.as_str());
-                let label = if n > 0 { format!("{g}  ({n})") } else { g.clone() };
-                let resp = ui.selectable_label(selected, label);
-                if resp.clicked() {
-                    self.group_filter = if selected { None } else { Some(g.clone()) };
-                }
-                resp.context_menu(|ui| {
-                    if ui.button("Новый проект здесь").clicked() {
-                        self.open_new_project(Some(g.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Открыть папку").clicked() {
-                        let _ = actions::open_path(&self.cfg.projects_root.join(&g));
-                        ui.close();
-                    }
-                });
-            }
-        });
-    }
-
-    /// Совпадения по файлам внутри проектов (для поиска «как в Spotlight»)
-    fn file_matches(&self, limit: usize) -> Vec<(usize, usize)> {
-        let q = self.search.trim().to_lowercase();
-        let words: Vec<&str> = q.split_whitespace().collect();
-        if words.is_empty() {
-            return Vec::new();
-        }
-        let cat = CATEGORIES[self.category.min(CATEGORIES.len() - 1)].1;
-        let mut out = Vec::new();
-        for (pi, p) in self.projects.iter().enumerate() {
-            if let Some(g) = &self.group_filter {
-                if &p.group != g {
-                    continue;
-                }
-            }
-            for (fi, f) in p.files.iter().enumerate() {
-                if !cat.is_empty() && !cat.contains(&f.kind) {
-                    continue;
-                }
-                let name = f.rel.to_lowercase();
-                if words.iter().all(|w| name.contains(w)) {
-                    out.push((pi, fi));
-                    if out.len() >= limit {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn section_title(ui: &mut egui::Ui, text: &str) {
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(text)
-                .font(egui::FontId::new(11.5, theme::semibold()))
-                .color(theme::TEXT_2),
-        );
-        ui.add_space(2.0);
-    }
-
-    fn project_list(&mut self, ui: &mut egui::Ui) {
-        if self.scan_rx.is_some() && self.projects.is_empty() {
-            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Ищу проекты…").color(theme::TEXT_2)));
-            return;
-        }
-        // навигация с клавиатуры (клавиши собраны в ui() до полей ввода)
-        if self.nav_len > 0 {
-            if self.key_down {
-                self.sel = (self.sel + 1).min(self.nav_len - 1);
-                self.scroll_to_sel = true;
-            }
-            if self.key_up {
-                self.sel = self.sel.saturating_sub(1);
-                self.scroll_to_sel = true;
-            }
-        }
-        let searching = !self.search.trim().is_empty();
-        let vis = self.visible();
-        let files = self.file_matches(12);
-        // поиск по содержимому — пересчитываем, только когда поменялся запрос или вырос индекс
-        let key = (self.search.trim().to_lowercase(), self.docs.len());
-        if key != self.hits_key {
-            self.hits = if key.0.chars().count() >= 3 { crate::index::search(&self.docs, &key.0, 15) } else { Vec::new() };
-            self.hits_key = key;
-        }
-        let content: Vec<&crate::index::Hit> = self.hits.iter().collect();
-        let pinned_set: Vec<PathBuf> = self.cfg.pinned.clone();
-        let recent: Vec<PathBuf> = if searching {
-            Vec::new()
-        } else {
-            self.recent.existing(6).iter().map(|r| r.path.clone()).collect()
-        };
-
-        let mut nav: usize = 0; // счётчик пунктов для навигации стрелками
-        let mut acts: Vec<Act> = Vec::new();
-        let enter = self.key_enter;
-        let ctrl_enter = self.key_ctrl_enter;
-        let alt = self.key_alt;
-        let sel = self.sel;
-        let mut scroll_rect: Option<egui::Rect> = None;
-
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // --- недавние (когда поиск пуст)
-            if !recent.is_empty() {
-                Self::section_title(ui, "НЕДАВНИЕ");
-                for path in &recent {
-                    let i = nav;
-                    nav += 1;
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let kind = if path.is_dir() {
-                        "Папка"
-                    } else {
-                        project::file_kind(&name).unwrap_or("Файл")
-                    };
-                    let parent = path
-                        .parent()
-                        .and_then(|p| p.strip_prefix(&self.cfg.projects_root).ok())
-                        .map(|p| p.to_string_lossy().replace('\\', " / "))
-                        .unwrap_or_default();
-                    let r = theme::file_row(ui, kind, &name, &parent, i == sel).on_hover_text(path.display().to_string());
-                    if i == sel && ctrl_enter {
-                        acts.push(Act::Open(path.clone()));
-                    } else if r.clicked() || (i == sel && enter) {
-                        acts.push(Act::Preview(path.clone(), recent.clone()));
-                    }
-                    Self::file_menu(&r, path, &mut acts);
-                    if i == sel {
-                        scroll_rect = Some(r.rect);
-                    }
-                }
-            }
-            // --- файлы, найденные поиском
-            if !files.is_empty() {
-                Self::section_title(ui, "ФАЙЛЫ");
-                for &(pi, fi) in &files {
-                    let p = &self.projects[pi];
-                    let f = &p.files[fi];
-                    let i = nav;
-                    nav += 1;
-                    let r = theme::file_row(ui, f.kind, &f.rel, &p.name, i == sel)
-                        .on_hover_text("Enter — просмотр, Ctrl+Enter — открыть в программе, правый клик — меню");
-                    if i == sel && ctrl_enter {
-                        acts.push(Act::Open(f.path.clone()));
-                    } else if r.clicked() || (i == sel && enter) {
-                        let sib = p.files.iter().map(|f| f.path.clone()).collect();
-                        acts.push(Act::Preview(f.path.clone(), sib));
-                    }
-                    Self::file_menu(&r, &f.path, &mut acts);
-                    if i == sel {
-                        scroll_rect = Some(r.rect);
-                    }
-                }
-            }
-            // --- совпадения внутри PDF и исходников
-            if !content.is_empty() {
-                Self::section_title(ui, &format!("ВНУТРИ ФАЙЛОВ · {}", content.len()));
-                for h in &content {
-                    let d = &self.docs[h.doc];
-                    let i = nav;
-                    nav += 1;
-                    let name = d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let office = crate::index::is_office(&name);
-                    let (kind, title) = match (d.page, h.line) {
-                        (Some(pg), _) => ("PDF", format!("{name} — стр. {}", pg + 1)),
-                        _ if office => ("Docs", name.clone()),
-                        (None, Some(l)) => ("Код", format!("{name} : {l}")),
-                        _ => ("Файл", name.clone()),
-                    };
-                    let r = theme::file_row(ui, kind, &title, &d.project, i == sel).on_hover_text(d.path.display().to_string());
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.add(egui::Label::new(egui::RichText::new(&h.snippet).small().color(theme::TEXT_2)).truncate());
-                    });
-                    if r.clicked() || (i == sel && enter) {
-                        let office = d.path.file_name().map(|n| crate::index::is_office(&n.to_string_lossy())).unwrap_or(false);
-                        acts.push(match (d.page, h.line) {
-                            (Some(pg), _) => Act::PreviewPage(d.path.clone(), pg),
-                            _ if office => Act::Preview(d.path.clone(), Vec::new()),
-                            (None, Some(l)) => Act::EditorAt(d.path.clone(), l),
-                            _ => Act::Open(d.path.clone()),
-                        });
-                    }
-                    Self::file_menu(&r, &d.path, &mut acts);
-                    if i == sel {
-                        scroll_rect = Some(r.rect);
-                    }
-                }
-            }
-            if searching {
-                let pdfs = self.docs.iter().filter(|d| d.page == Some(0)).count();
-                let busy = self.index_rx.is_some() || !self.pdf_owner.is_empty();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Поиск по содержимому: {} документов{}{}",
-                        self.docs.len(),
-                        if pdfs > 0 { format!(" (из них {pdfs} PDF)") } else { String::new() },
-                        if busy { format!(" · индексирую… осталось PDF: {}", self.pdf_owner.len()) } else { String::new() }
-                    ))
-                    .small()
-                    .color(theme::TEXT_2),
-                );
-            }
-            if self.projects.is_empty() && !searching && self.scan_rx.is_none() {
-                // пустая папка проектов (новый компьютер): объясняем, что делать
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Здесь появятся твои проекты").size(17.0).family(theme::semibold()).color(theme::TEXT));
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "Верстак показывает папки из {}.\nСоздай первый проект или перенеси туда свои папки — они появятся сами.",
-                                self.cfg.projects_root.display()
-                            ))
-                            .color(theme::TEXT_2),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::primary_button(ui, "+ Новый проект").clicked() {
-                            acts.push(Act::NewProject);
-                        }
-                        if theme::ghost_button(ui, "Открыть папку").clicked() {
-                            let _ = std::fs::create_dir_all(&self.cfg.projects_root);
-                            acts.push(Act::Open(self.cfg.projects_root.clone()));
-                        }
-                        if theme::ghost_button(ui, "Другая папка…").clicked() {
-                            acts.push(Act::Settings);
-                        }
-                    });
-                });
-            } else if vis.is_empty() && files.is_empty() && content.is_empty() {
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Ничего не найдено").color(theme::TEXT_2));
-                    ui.add_space(6.0);
-                    if theme::ghost_button(ui, "Создать новый проект").clicked() {
-                        acts.push(Act::NewProject);
-                    }
-                });
-            }
-
-            // --- закреплённые и остальные проекты
-            let (pinned, rest): (Vec<usize>, Vec<usize>) = if searching {
-                (Vec::new(), vis.clone())
-            } else {
-                vis.iter().partition(|&&i| pinned_set.contains(&self.projects[i].path))
-            };
-            if !pinned.is_empty() {
-                Self::section_title(ui, "ЗАКРЕПЛЁННЫЕ");
-                for &idx in &pinned {
-                    let i = nav;
-                    nav += 1;
-                    let rect = self.draw_card(ui, idx, true, i == sel, enter, alt, &mut acts);
-                    if i == sel {
-                        scroll_rect = Some(rect);
-                    }
-                }
-            }
-            if searching && !rest.is_empty() {
-                Self::section_title(ui, &format!("ПРОЕКТЫ · {}", rest.len()));
-            }
-            let mut last_group: Option<String> = None;
-            for &idx in &rest {
-                let p = &self.projects[idx];
-                if !searching && self.sort == SortMode::Folders && last_group.as_deref() != Some(p.group.as_str()) {
-                    Self::section_title(ui, &p.group.to_uppercase());
-                    last_group = Some(p.group.clone());
-                }
-                let i = nav;
-                nav += 1;
-                let is_pinned = pinned_set.contains(&p.path);
-                let rect = self.draw_card(ui, idx, is_pinned, i == sel, enter, alt, &mut acts);
-                if i == sel {
-                    scroll_rect = Some(rect);
-                }
-            }
-            // подсказка по клавишам
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(
-                    "↑↓ выбрать · Enter — просмотр/папка · Ctrl+Enter — в программе · Alt+1 папка · Alt+2 редактор · Alt+3 терминал · Alt+4 KiCad · Esc спрятать",
-                )
-                .small()
-                .color(theme::TEXT_2),
-            );
-            ui.add_space(24.0);
-            if self.scroll_to_sel {
-                if let Some(r) = scroll_rect {
-                    ui.scroll_to_rect(r, Some(egui::Align::Center));
-                }
-            }
-        });
-
-        self.scroll_to_sel = false;
-        self.nav_len = nav;
-        if self.sel >= self.nav_len {
-            self.sel = self.nav_len.saturating_sub(1);
-        }
-        for a in acts {
-            self.run_act(a);
-        }
-    }
-
-    /// Вкладка «Полка»
-    fn shelf_ui(&mut self, ui: &mut egui::Ui) {
-        let mut remove: Option<PathBuf> = None;
-        let mut acts: Vec<Act> = Vec::new();
-        let mut drag_out: Option<PathBuf> = None;
-        if self.shelf.items.is_empty() {
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("Полка пуста").font(egui::FontId::new(16.0, theme::semibold())).color(theme::TEXT));
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Перетащи файлы из Проводника, Telegram или браузера на язычок или на панель.\n\
-                         Отсюда их можно вытащить в любую программу или разложить по проектам.",
-                    )
-                    .color(theme::TEXT_2),
-                );
-            });
-            return;
-        }
-        // куда раскладывать
-        let names: Vec<(PathBuf, String)> =
-            self.projects.iter().map(|p| (p.path.clone(), p.rel.clone())).collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("В проект:").color(theme::TEXT_2));
-            let cur = self
-                .shelf_target
-                .as_ref()
-                .and_then(|t| names.iter().find(|(p, _)| p == t))
-                .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| "выбери проект…".into());
-            egui::ComboBox::from_id_salt("shelf_target")
-                .width((ui.available_width() - 20.0).clamp(120.0, 320.0))
-                .selected_text(cur)
-                .show_ui(ui, |ui| {
-                    for (p, n) in &names {
-                        ui.selectable_value(&mut self.shelf_target, Some(p.clone()), n);
-                    }
-                });
-        });
-        ui.horizontal_wrapped(|ui| {
-            let can = self.shelf_target.is_some();
-            let mv = theme::primary_button(ui, "Переместить всё");
-            let cp = theme::ghost_button(ui, "Копировать");
-            if can {
-                if mv.on_hover_text("Файлы разложатся по папкам проекта: PDF → datasheets, фото → photos…").clicked() {
-                    self.shelf_to_project(false);
-                }
-                if cp.clicked() {
-                    self.shelf_to_project(true);
-                }
-            } else if mv.clicked() || cp.clicked() {
-                self.notify("Сначала выбери проект", false);
-            }
-            if theme::ghost_button(ui, "Очистить").on_hover_text("Убрать всё с полки (файлы остаются на месте)").clicked() {
-                self.shelf.clear();
-            }
-            // конвертировать всё подходящее с полки разом
-            let items = self.shelf.items.clone();
-            let mut all: Vec<crate::convert::Conv> = Vec::new();
-            for f in &items {
-                for c in crate::convert::options_for(f) {
-                    if !all.contains(&c) {
-                        all.push(c);
-                    }
-                }
-            }
-            if !all.is_empty() {
-                ui.menu_button("Конвертировать всё…", |ui| {
-                    for c in all {
-                        let fit: Vec<PathBuf> = items.iter().filter(|f| crate::convert::options_for(f).contains(&c)).cloned().collect();
-                        if ui.button(format!("{}  ({})", c.label(), fit.len())).clicked() {
-                            // «Фото → один PDF» — одно задание на все фото, остальное — пачкой
-                            if c == crate::convert::Conv::PdfToPng {
-                                for f in fit {
-                                    acts.push(Act::Convert(c.clone(), vec![f]));
-                                }
-                            } else {
-                                acts.push(Act::Convert(c, fit));
-                            }
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        });
-        ui.label(
-            egui::RichText::new("Тяни файл мышкой — в Telegram, слайсер, Проводник · клик — просмотр · правый клик — меню")
-                .small()
-                .color(theme::TEXT_2),
-        );
-        ui.add_space(4.0);
-        let items = self.shelf.items.clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for p in &items {
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let kind = if p.is_dir() { "Папка" } else { project::file_kind(&name).unwrap_or("Файл") };
-                let parent = p.parent().map(|x| x.display().to_string()).unwrap_or_default();
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 30.0;
-                    let r = ui
-                        .allocate_ui(egui::vec2(w.max(50.0), 30.0), |ui| theme::file_row(ui, kind, &name, &parent, false))
-                        .inner;
-                    if r.drag_started() {
-                        drag_out = Some(p.clone());
-                    } else if r.clicked() {
-                        acts.push(Act::Preview(p.clone(), items.clone()));
-                    }
-                    Self::file_menu(&r, p, &mut acts);
-                    if ui.add(egui::Button::new(egui::RichText::new("×").size(18.0).color(theme::TEXT_2)).frame(false))
-                        .on_hover_text("Убрать с полки (файл остаётся на месте)")
-                        .clicked()
-                    {
-                        remove = Some(p.clone());
-                    }
-                });
-            }
-        });
-        if let Some(p) = remove {
-            self.shelf.remove(&p);
-        }
-        if let Some(p) = drag_out {
-            self.start_drag_out(p);
-        }
-        for a in acts {
-            self.run_act(a);
-        }
-    }
-
-    /// Перетаскивание файла из Верстака в другую программу (Windows, через OLE)
-    fn start_drag_out(&mut self, path: PathBuf) {
-        #[cfg(windows)]
-        {
-            let Some(w) = self.window else { return };
-            let r = drag::start_drag(
-                &w,
-                drag::DragItem::Files(vec![path]),
-                drag::Image::Raw(self.drag_icon.clone()),
-                |_result, _pos| {},
-                drag::Options::default(),
-            );
-            if let Err(e) = r {
-                self.notify(format!("Не удалось начать перетаскивание: {e}"), true);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = path;
-            self.notify("Перетаскивание наружу работает в Windows", false);
-        }
-    }
-
-    fn shelf_to_project(&mut self, copy: bool) {
-        let Some(proj) = self.shelf_target.clone() else { return };
-        let mut done = 0;
-        let mut errors = Vec::new();
-        let mut copied_instead = 0;
-        for f in self.shelf.items.clone() {
-            match crate::shelf::put_into_project(&f, &proj, copy) {
-                Ok((_, moved)) => {
-                    done += 1;
-                    if !copy && !moved {
-                        copied_instead += 1;
-                    }
-                    self.shelf.remove(&f);
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        let mut msg = format!("{} {done} файл(ов) в {}", if copy { "Скопировано" } else { "Перемещено" }, proj.display());
-        if copied_instead > 0 {
-            msg += &format!(" · {copied_instead} с другого диска скопированы, оригиналы на месте");
-        }
-        if !errors.is_empty() {
-            msg += &format!("\nНе получилось: {}", errors.join("; "));
-        }
-        self.notify(msg, !errors.is_empty());
-        self.rescan();
-    }
-
-    fn copy_text(&mut self, text: &str) {
-        let ok = self.clipboard.as_mut().map(|c| c.set_text(text.to_string()).is_ok()).unwrap_or(false);
-        if ok {
-            crate::shelf::clip_push(&mut self.clips, text);
-            self.notify("Скопировано — вставь Ctrl+V", false);
-        } else {
-            self.notify("Не удалось записать в буфер обмена", true);
-        }
-    }
-
-    /// Вкладка «Буфер»: сниппеты + история копирования
-    fn clip_ui(&mut self, ui: &mut egui::Ui) {
-        let q = self.search.trim().to_lowercase();
-        let mut copy: Option<String> = None;
-        let mut del_snip: Option<usize> = None;
-        let enter = self.key_enter;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            Self::section_title(ui, "СНИППЕТЫ");
-            let mut first = true;
-            for (i, sn) in self.snippets.items.iter().enumerate() {
-                if !q.is_empty() && !sn.key.to_lowercase().contains(&q) && !sn.text.to_lowercase().contains(&q) {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 30.0;
-                    let r = ui
-                        .allocate_ui(egui::vec2(w.max(50.0), 30.0), |ui| {
-                            theme::file_row(ui, &sn.key, &crate::shelf::one_line(&sn.text, 80), "", first && enter)
-                        })
-                        .inner
-                        .on_hover_text(&sn.text);
-                    if r.clicked() || (first && enter && !q.is_empty()) {
-                        copy = Some(sn.text.clone());
-                    }
-                    if ui.add(egui::Button::new(egui::RichText::new("×").size(18.0).color(theme::TEXT_2)).frame(false)).on_hover_text("Удалить сниппет").clicked() {
-                        del_snip = Some(i);
-                    }
-                });
-                first = false;
-            }
-            // добавить сниппет
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_snip_key).hint_text(";ключ").desired_width(80.0));
-                ui.add(egui::TextEdit::singleline(&mut self.new_snip_text).hint_text("текст, который вставлять").desired_width((ui.available_width() - 110.0).max(80.0)));
-                let can = !self.new_snip_key.trim().is_empty() && !self.new_snip_text.is_empty();
-                if theme::ghost_button(ui, "Добавить").clicked() && can {
-                    self.snippets.items.push(crate::shelf::Snippet {
-                        key: self.new_snip_key.trim().to_string(),
-                        text: self.new_snip_text.clone(),
-                    });
-                    self.snippets.save();
-                    self.new_snip_key.clear();
-                    self.new_snip_text.clear();
-                }
-            });
-
-            Self::section_title(ui, if self.cfg.clip_history { "ИСТОРИЯ КОПИРОВАНИЯ" } else { "ИСТОРИЯ ВЫКЛЮЧЕНА В НАСТРОЙКАХ" });
-            let now = chrono::Local::now();
-            for c in self.clips.iter() {
-                if !q.is_empty() && !c.text.to_lowercase().contains(&q) {
-                    continue;
-                }
-                let mins = (now - c.at).num_minutes();
-                let when = if mins < 1 { "только что".to_string() } else if mins < 60 { format!("{mins} мин") } else { c.at.format("%H:%M").to_string() };
-                let kind = if c.text.starts_with("http") { "Ссылка" } else if c.text.contains('\n') { "Текст" } else { "Строка" };
-                let r = theme::file_row(ui, kind, &crate::shelf::one_line(&c.text, 90), &when, false)
-                    .on_hover_text(crate::shelf::one_line(&c.text, 400));
-                if r.clicked() {
-                    copy = Some(c.text.clone());
-                }
-            }
-            if self.clips.is_empty() && self.cfg.clip_history {
-                ui.label(egui::RichText::new("Скопируй что-нибудь (Ctrl+C) — появится здесь. Хранится только пока Верстак запущен.").small().color(theme::TEXT_2));
-            }
-            ui.add_space(20.0);
-        });
-        if let Some(i) = del_snip {
-            self.snippets.items.remove(i);
-            self.snippets.save();
-        }
-        if let Some(t) = copy {
-            self.copy_text(&t);
-        }
-    }
-
-    /// Карточка проекта. Возвращает её прямоугольник (для прокрутки к выбранной).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_card(
-        &self,
-        ui: &mut egui::Ui,
-        idx: usize,
-        pinned: bool,
-        selected: bool,
-        enter: bool,
-        alt: Option<u8>,
-        acts: &mut Vec<Act>,
-    ) -> egui::Rect {
-        let p = &self.projects[idx];
-        if selected {
-            // клавиши для выбранного проекта
-            match (enter, alt) {
-                (true, _) | (_, Some(1)) => acts.push(Act::Open(p.path.clone())),
-                (_, Some(2)) => acts.push(Act::Editor(p.path.clone())),
-                (_, Some(3)) => acts.push(Act::Terminal(p.path.clone())),
-                (_, Some(4)) => {
-                    if let Some(k) = &p.kicad_pro {
-                        acts.push(Act::Open(k.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let (_, rect) = theme::glass_card(ui, selected, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width((ui.available_width() - 30.0).max(0.0));
-                    ui.label(
-                        egui::RichText::new(&p.name)
-                            .font(egui::FontId::new(15.5, theme::semibold()))
-                            .color(theme::TEXT),
-                    );
-                    for k in p.kinds.iter().filter(|k| **k != "git") {
-                        theme::pill(ui, theme::kind_name(k), theme::kind_color(k));
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if theme::star_button(ui, pinned).on_hover_text(if pinned { "Открепить" } else { "Закрепить наверху списка" }).clicked() {
-                        acts.push(Act::TogglePin(p.path.clone()));
-                    }
-                });
-            });
-            let mut info = p.rel.clone();
-            if !p.meta.client.is_empty() {
-                info += &format!("  ·  {}", p.meta.client);
-            }
-            if !p.meta.mcu.is_empty() {
-                info += &format!("  ·  {}", p.meta.mcu);
-            }
-            if !p.meta.deadline.is_empty() {
-                info += &format!("  ·  срок {}", p.meta.deadline);
-            }
-            if let Some(t) = p.modified {
-                let dt: chrono::DateTime<chrono::Local> = t.into();
-                info += &format!("  ·  {}", dt.format("%d.%m.%Y"));
-            }
-            ui.label(egui::RichText::new(info).small().color(theme::TEXT_2));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let mut st = p.meta.status;
-                theme::dot(ui, theme::status_color(st));
-                egui::ComboBox::from_id_salt(("status", &p.path))
-                    .width(104.0)
-                    .selected_text(st.label())
-                    .show_ui(ui, |ui| {
-                        for s in Status::ALL {
-                            ui.selectable_value(&mut st, s, s.label());
-                        }
-                    });
-                if st != p.meta.status {
-                    acts.push(Act::Status(idx, st));
-                }
-                ui.add_space(4.0);
-                if theme::ghost_button(ui, "Папка").on_hover_text("Открыть в Проводнике · Alt+1").clicked() {
-                    acts.push(Act::Open(p.path.clone()));
-                }
-                if theme::ghost_button(ui, actions::editor_label(&self.cfg.editor_cmd)).on_hover_text("Открыть в редакторе кода (меняется в Настройках) · Alt+2").clicked() {
-                    acts.push(Act::Editor(p.path.clone()));
-                }
-                if theme::ghost_button(ui, "Терминал").on_hover_text("Командная строка в папке проекта · Alt+3").clicked() {
-                    acts.push(Act::Terminal(p.path.clone()));
-                }
-                if let Some(k) = &p.kicad_pro {
-                    if theme::ghost_button(ui, "KiCad").on_hover_text("Открыть плату в KiCad · Alt+4").clicked() {
-                        acts.push(Act::Open(k.clone()));
-                    }
-                }
-                // плата + интерактивный BOM прямо в панели
-                if let Some(f) = p.files.iter().find(|f| f.rel.ends_with(".kicad_pcb")) {
-                    if theme::ghost_button(ui, "Для завода").on_hover_text("Gerber ZIP + BOM + CPL для JLCPCB/PCBWay в releases/").clicked() {
-                        acts.push(Act::Convert(crate::convert::Conv::Production, vec![f.path.clone()]));
-                    }
-                    if theme::ghost_button(ui, "Плата · BOM").clicked() {
-                        let sib = p.files.iter().filter(|x| x.rel.ends_with(".kicad_pcb")).map(|x| x.path.clone()).collect();
-                        acts.push(Act::Preview(f.path.clone(), sib));
-                    }
-                }
-                let readme = p.path.join("README.md");
-                if readme.exists() && theme::ghost_button(ui, "README").clicked() {
-                    acts.push(Act::Preview(readme, Vec::new()));
-                }
-                if let Some((dir, st)) = self.github.status_for(&p.path) {
-                    let label = format!("GitHub · {}", st.summary());
-                    if theme::chip(ui, &label, !st.changes.is_empty() || st.ahead > 0).on_hover_text("Сохранить версию и отправить на GitHub").clicked() {
-                        let d = dir.clone();
-                        acts.push(Act::GitSave(d));
-                    }
-                }
-                ui.menu_button("+ Файл", |ui| {
-                    for k in crate::editors::NewKind::ALL {
-                        if ui.button(k.label()).clicked() {
-                            acts.push(Act::NewFile(p.path.clone(), k));
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if !p.files.is_empty() {
-                ui.add_space(2.0);
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("Файлы · {}", p.files.len())).small().color(theme::TEXT_2),
-                )
-                .id_salt(("files", &p.path))
-                .show(ui, |ui| {
-                    for f in p.files.iter().take(150) {
-                        let r = theme::file_row(ui, f.kind, &f.rel, &human_size(f.size), false)
-                            .on_hover_text("Клик — просмотр, правый клик — меню (в папке, конвертировать)");
-                        if r.clicked() {
-                            let sib = p.files.iter().map(|f| f.path.clone()).collect();
-                            acts.push(Act::Preview(f.path.clone(), sib));
-                        }
-                        Self::file_menu(&r, &f.path, acts);
-                    }
-                    if p.files.len() > 150 {
-                        ui.label(egui::RichText::new(format!("…и ещё {}", p.files.len() - 150)).small().color(theme::TEXT_2));
-                    }
-                });
-            }
-        });
-        ui.add_space(8.0);
-        rect
     }
 
     // ------------------------------------------------------------ окна
@@ -2165,25 +1783,24 @@ impl VerstakApp {
         let Some(l) = self.leave.clone() else { return };
         let name = self.viewer.as_ref().and_then(|v| v.path.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let mut choice = 0; // 1 — сохранить, 2 — не сохранять, 3 — отмена
-        egui::Window::new("Несохранённые правки")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!("В «{name}» есть несохранённые правки."));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Сохранить").clicked() {
-                        choice = 1;
-                    }
-                    if ui.add(egui::Button::new(egui::RichText::new("Не сохранять").color(theme::RED))).on_hover_text("Правки пропадут, файл останется как был").clicked() {
-                        choice = 2;
-                    }
-                    if theme::ghost_button(ui, "Отмена").clicked() {
-                        choice = 3;
-                    }
-                });
+        let open = theme::dialog(ctx, "Несохранённые правки", 400.0, None, |ui| {
+            ui.add(egui::Label::new(format!("В «{name}» есть несохранённые правки.")).wrap());
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, "Сохранить").clicked() {
+                    choice = 1;
+                }
+                if theme::danger_button(ui, "Не сохранять").on_hover_text("Правки пропадут, файл останется как был").clicked() {
+                    choice = 2;
+                }
+                if theme::ghost_button(ui, "Отмена").clicked() {
+                    choice = 3;
+                }
             });
+        });
+        if !open {
+            choice = 3;
+        }
         match choice {
             1 => {
                 if self.save_viewer() {
@@ -2214,36 +1831,31 @@ impl VerstakApp {
     fn new_file_window(&mut self, ctx: &egui::Context) {
         let Some((dir, mut kind, mut name)) = self.new_file.clone() else { return };
         let mut create = false;
-        let mut open = true;
-        egui::Window::new("Новый файл")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(format!("В проекте «{}»", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).color(theme::TEXT_2));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for k in crate::editors::NewKind::ALL {
-                        if theme::chip(ui, k.label(), k == kind).clicked() {
-                            kind = k;
-                        }
+        let open = theme::dialog(ctx, "Новый файл", 400.0, None, |ui| {
+            theme::hint(ui, &format!("В проекте «{}»", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for k in crate::editors::NewKind::ALL {
+                    if theme::chip(ui, k.label(), k == kind).clicked() {
+                        kind = k;
                     }
-                });
-                ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название, например «BOM v2» или «Паспорт»").desired_width(320.0));
-                if !r.has_focus() && name.is_empty() {
-                    r.request_focus();
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    create = true;
-                }
-                ui.label(egui::RichText::new("Файл появится в папке docs/ проекта (если она есть). Занятое имя не перезапишется").small().color(theme::TEXT_2));
-                ui.add_space(6.0);
-                if theme::primary_button(ui, "Создать и открыть").clicked() {
-                    create = true;
                 }
             });
+            ui.add_space(6.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название, например «Заметки» или «План»").desired_width(f32::INFINITY));
+            if !r.has_focus() && name.is_empty() {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                create = true;
+            }
+            theme::hint(ui, "Файл появится в папке docs/ проекта (если она есть). Занятое имя не перезапишется");
+            ui.add_space(6.0);
+            if theme::primary_button(ui, "Создать и открыть").clicked() {
+                create = true;
+            }
+        });
         self.new_file = if open { Some((dir.clone(), kind, name.clone())) } else { None };
         if create {
             self.new_file = None;
@@ -2270,25 +1882,20 @@ impl VerstakApp {
             return;
         };
         let mut go = false;
-        let mut open = true;
-        egui::Window::new("Переименовать")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(320.0));
-                if !r.has_focus() && !go {
-                    r.request_focus();
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    go = true;
-                }
-                ui.label(egui::RichText::new("Расширение сохранится. Занятое имя не перезапишется").small().color(theme::TEXT_2));
-                if theme::primary_button(ui, "Переименовать").clicked() {
-                    go = true;
-                }
-            });
+        let open = theme::dialog(ctx, "Переименовать", 400.0, None, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
+            if !r.has_focus() && !go {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            theme::hint(ui, "Расширение сохранится. Занятое имя не перезапишется");
+            ui.add_space(6.0);
+            if theme::primary_button(ui, "Переименовать").clicked() {
+                go = true;
+            }
+        });
         self.rename = if open { Some(name.clone()) } else { None };
         if go {
             if self.viewer_dirty() {
@@ -2316,107 +1923,138 @@ impl VerstakApp {
         if !self.new_open {
             return;
         }
-        let mut open = true;
         let mut created: Option<PathBuf> = None;
         let mut error: Option<String> = None;
-        egui::Window::new("Новый проект")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::Grid::new("np_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                    ui.label("Шаблон");
-                    let cur = self.templates.get(self.tpl_idx).map(|t| t.name.clone()).unwrap_or_default();
-                    egui::ComboBox::from_id_salt("tpl").width(260.0).selected_text(cur).show_ui(ui, |ui| {
-                        for (i, t) in self.templates.iter().enumerate() {
-                            ui.selectable_value(&mut self.tpl_idx, i, &t.name).on_hover_text(&t.description);
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("");
-                    if let Some(t) = self.templates.get(self.tpl_idx) {
-                        ui.label(egui::RichText::new(&t.description).weak().small());
-                    }
-                    ui.end_row();
-
-                    ui.label("Название *");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.np.name)
-                            .hint_text("Aquabox Cooler")
-                            .desired_width(260.0),
-                    );
-                    if self.focus_name {
-                        r.request_focus();
-                        self.focus_name = false;
-                    }
-                    ui.end_row();
-
-                    ui.label("Папка");
-                    egui::ComboBox::from_id_salt("grp")
-                        .width(260.0)
-                        .selected_text(if self.np.group.is_empty() { "(в корень)".to_string() } else { self.np.group.clone() })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.np.group, String::new(), "(в корень)");
-                            for g in &self.groups {
-                                ui.selectable_value(&mut self.np.group, g.clone(), g);
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.np.group)
-                            .hint_text("…или впишите новую папку")
-                            .desired_width(260.0),
-                    );
-                    ui.end_row();
-
-                    ui.label("Клиент");
-                    ui.add(egui::TextEdit::singleline(&mut self.np.client).desired_width(260.0));
-                    ui.end_row();
-
-                    ui.label("МК / компонент");
-                    ui.add(egui::TextEdit::singleline(&mut self.np.mcu).hint_text("ESP32-S3, STM32F103…").desired_width(260.0));
-                    ui.end_row();
-
-                    ui.label("Срок");
-                    ui.add(egui::TextEdit::singleline(&mut self.np.deadline).hint_text("до 25.12").desired_width(260.0));
-                    ui.end_row();
-
-                    ui.label("Описание");
-                    ui.add(egui::TextEdit::multiline(&mut self.np.description).desired_rows(3).desired_width(260.0));
-                    ui.end_row();
-                });
-                ui.checkbox(&mut self.np.date_prefix, "Дата в начале имени папки (2026-12_…)");
-                ui.checkbox(&mut self.cfg.git_init, "Сделать git init");
-
-                ui.separator();
-                let path = project::target_path(&self.cfg.projects_root, &self.np, &today());
-                let exists = path.exists();
-                ui.label(egui::RichText::new(path.display().to_string()).monospace().small());
-                if exists {
-                    ui.colored_label(ui.visuals().error_fg_color, "Такая папка уже есть — выберите другое название");
-                }
-                ui.add_space(6.0);
+        let open = theme::dialog(ctx, "Новый проект", 440.0, None, |ui| {
+            // подпись слева, поле справа — на всю оставшуюся ширину
+            let field = (ui.available_width() - 118.0).max(140.0);
+            let line = |ui: &mut egui::Ui, label: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
                 ui.horizontal(|ui| {
-                    let can = !self.np.name.trim().is_empty() && !exists && !self.templates.is_empty();
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-                    let btn = ui.add_enabled(can, egui::Button::new("Создать")).on_hover_text("Ctrl+Enter");
-                    if btn.clicked() || (can && enter) {
-                        let tpl = self.templates[self.tpl_idx].clone();
-                        match project::create(&self.cfg.projects_root, &self.np, &tpl, self.cfg.git_init, &today()) {
-                            Ok(p) => created = Some(p),
-                            Err(e) => error = Some(e),
+                    ui.allocate_ui_with_layout(egui::vec2(110.0, theme::BTN_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(110.0);
+                        ui.label(egui::RichText::new(label).color(theme::text_2()));
+                    });
+                    add(ui);
+                });
+            };
+            line(ui, "Шаблон", &mut |ui| {
+                let cur = self.templates.get(self.tpl_idx).map(|t| t.name.clone()).unwrap_or_default();
+                // полный список — отдельный: иначе он остался бы высотой с короткий. `full` — его имя, как его составляет ComboBox
+                let name = if self.tpl_all { "tpl_all" } else { "tpl" };
+                let full = ui.make_persistent_id(egui::IdSalt::new("tpl_all")).with("popup");
+                theme::combo(name, field, cur).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let groups = templates::grouped(&self.templates, self.works, self.tpl_all);
+                    for (head, list) in &groups {
+                        if !head.is_empty() {
+                            ui.add_space(4.0);
+                            theme::section(ui, head);
+                        }
+                        for &i in list {
+                            let t = &self.templates[i];
+                            if ui.selectable_label(i == self.tpl_idx, &t.name).on_hover_text(&t.description).clicked() {
+                                self.tpl_idx = i;
+                                ui.close();
+                            }
                         }
                     }
-                    if ui.button("Отмена").clicked() {
-                        self.new_open = false;
+                    let more = self.templates.len() - groups.iter().map(|g| g.1.len()).sum::<usize>();
+                    if more > 0 {
+                        ui.separator();
+                        let r = ui.selectable_label(false, format!("Все шаблоны · ещё {more}"));
+                        if r.on_hover_text("Остальные — для других занятий. Чем занимаешься, можно поменять в Настройках → Основное").clicked() {
+                            self.tpl_all = true;
+                            egui::Popup::open_id(ui.ctx(), full);
+                        }
                     }
                 });
             });
+            let tpl = self.templates.get(self.tpl_idx).cloned().unwrap_or_default();
+            theme::hint(ui, &tpl.description);
+            // клиента и срок спрашиваем у тех, кто работает на заказ, остальное — если это есть в шаблоне
+            let asks = |key: &str| tpl.asks(key) || (key != "mcu" && self.works.has(Work::Orders));
+            let [client, mcu, deadline] = ["client", "mcu", "deadline"].map(asks);
+            line(ui, "Название *", &mut |ui| {
+                let r = ui.add(np_edit(&mut self.np.name, &tpl.example, field));
+                if std::mem::take(&mut self.focus_name) {
+                    r.request_focus();
+                }
+            });
+            if self.groups.is_empty() {
+                line(ui, "Папка", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.group, "не обязательно: общая для похожих", field));
+                });
+            } else {
+                line(ui, "Папка", &mut |ui| {
+                    let cur = if self.np.group.is_empty() { "Без группы" } else { self.np.group.as_str() }.to_string();
+                    theme::combo("grp", field, cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.np.group, String::new(), "Без группы");
+                        for g in &self.groups {
+                            ui.selectable_value(&mut self.np.group, g.clone(), g);
+                        }
+                    });
+                });
+                line(ui, "", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.group, "…или впиши новую папку", field));
+                });
+            }
+            if client {
+                line(ui, "Клиент", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.client, "", field));
+                });
+            }
+            if mcu {
+                line(ui, "Контроллер", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.mcu, "ATmega328, ESP32, STM32…", field));
+                });
+            }
+            if deadline {
+                line(ui, "Срок", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.deadline, "до 25.12", field));
+                });
+            }
+            line(ui, "Описание", &mut |ui| {
+                ui.add(egui::TextEdit::multiline(&mut self.np.description).desired_rows(2).desired_width(field));
+            });
+            ui.checkbox(&mut self.np.date_prefix, "Дата в начале имени папки (2026-12_…)");
+            if self.has_git {
+                ui.checkbox(&mut self.cfg.git_init, "Сразу вести версии (git)");
+            }
+            ui.separator();
+            let path = project::target_path(&self.cfg.projects_root, &self.np, &today());
+            let exists = path.exists();
+            let named = !self.np.name.trim().is_empty();
+            if exists && named {
+                ui.label(egui::RichText::new("Такая папка уже есть — выбери другое название").color(theme::orange()));
+            } else {
+                theme::hint(ui, &if named { path.display().to_string() } else { "Впиши название — покажу, где появится папка".into() });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let can = named && !exists && !self.templates.is_empty();
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+                let btn = ui.add_enabled_ui(can, |ui| theme::primary_button(ui, "Создать")).inner.on_hover_text("Ctrl+Enter");
+                if btn.clicked() || (can && enter) {
+                    // вписали, а потом выбрали шаблон, где об этом не спрашиваем
+                    for (asked, text) in [(client, &mut self.np.client), (mcu, &mut self.np.mcu), (deadline, &mut self.np.deadline)] {
+                        if !asked {
+                            text.clear();
+                        }
+                    }
+                    match project::create(&self.cfg.projects_root, &self.np, &tpl, self.cfg.git_init, &today()) {
+                        Ok(p) => {
+                            self.cfg.template = tpl.id.clone();
+                            self.cfg.date_prefix = self.np.date_prefix;
+                            created = Some(p);
+                        }
+                        Err(e) => error = Some(e),
+                    }
+                }
+                if theme::ghost_button(ui, "Отмена").clicked() {
+                    self.new_open = false;
+                }
+            });
+        });
         if !open {
             self.new_open = false;
         }
@@ -2425,40 +2063,117 @@ impl VerstakApp {
         }
         if let Some(p) = created {
             self.new_open = false;
-            let _ = self.cfg.save(); // запомнить галочку git init
+            let _ = self.cfg.save(); // запомнить шаблон и галочки
             let _ = actions::open_path(&p);
             self.notify(format!("Создан: {}", p.display()), false);
             self.rescan();
         }
     }
 
+    /// Сообщение внизу панели: что сейчас делается и чем кончилось. Поверх списка — строки под курсором не прыгают
     fn toast_area(&mut self, ctx: &egui::Context) {
-        let Some(t) = &self.toast else { return };
-        let ttl = if t.error { 8 } else { 4 };
-        if t.at.elapsed() > Duration::from_secs(ttl) {
+        if self.toast.as_ref().is_some_and(|t| t.at.elapsed().as_secs() >= if t.error { 8 } else { 4 }) {
             self.toast = None;
+        }
+        if self.toast.is_none() && self.jobs.is_empty() {
             return;
         }
-        let (text, error) = (t.text.clone(), t.error);
+        let panel = theme::panel(ctx);
+        let mut close = false;
         #[allow(deprecated)]
-        let toast_id = egui::Id::new("toast");
-        egui::Area::new(toast_id)
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+        egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Foreground)
+            .constrain_to(panel)
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0])
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_max_width(560.0);
-                    if error {
-                        ui.colored_label(ui.visuals().error_fg_color, text);
-                    } else {
-                        ui.label(text);
+                let r = egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_max_width((panel.width() - 48.0).min(520.0));
+                    for j in &self.jobs {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(theme::accent()));
+                            ui.add(egui::Label::new(&j.label).truncate());
+                        });
+                    }
+                    if let Some(t) = &self.toast {
+                        ui.horizontal(|ui| {
+                            let (icon, color) = if t.error { (theme::ic::WARN, theme::orange()) } else { (theme::ic::CHECK, theme::green()) };
+                            ui.label(egui::RichText::new(icon).font(theme::icon_font(14.0)).color(color));
+                            ui.add(egui::Label::new(&t.text).wrap());
+                        });
                     }
                 });
+                close = r.response.interact(egui::Sense::click()).clicked();
             });
+        if close {
+            self.toast = None;
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
+impl VerstakApp {
+    /// Содержимое панели: шапка и список или просмотр файла
+    fn panel_ui(&mut self, ui: &mut egui::Ui, panel: egui::Rect) {
+        let gutter = theme::GUTTER as i8;
+        if self.viewer.is_some() {
+            if self.key_left {
+                self.request_leave(Leave::Step(-1));
+            }
+            if self.key_right {
+                self.request_leave(Leave::Step(1));
+            }
+            if let Some(p) = self.viewer.as_ref().map(|v| v.path.clone()) {
+                if self.keys.ctrl_enter {
+                    self.run_act(Act::Open(p));
+                } else if self.keys.shift_enter && crate::slicer::accepts(&p) {
+                    self.run_act(Act::Slice(vec![p], None));
+                }
+            }
+            egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(gutter)).show(ui, |ui| self.viewer_ui(ui));
+        } else {
+            let top = egui::Margin { left: gutter, right: gutter, top: gutter, bottom: 6 };
+            egui::Panel::top("top").frame(egui::Frame::new().inner_margin(top)).show_separator_line(false).show(ui, |ui| self.header(ui));
+            if self.tab == Tab::Projects && panel.width() >= 860.0 {
+                egui::Panel::left("groups")
+                    .resizable(true)
+                    .default_size(220.0)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().inner_margin(egui::Margin { left: gutter, ..Default::default() }))
+                    .show(ui, |ui| self.side_panel(ui));
+            }
+            // снизу список не доходит до кромки панели на пиксель, чтобы её не закрыть
+            let edge = egui::Margin { bottom: 1, ..Default::default() };
+            egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(edge)).show(ui, |ui| match self.tab {
+                Tab::Projects => self.home_ui(ui),
+                Tab::Shelf => self.shelf_ui(ui),
+                Tab::Clip => self.clip_ui(ui),
+            });
+        }
+        // подсветка, пока над окном тащат файлы
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = panel.shrink(8.0);
+            let cr = egui::CornerRadius::same(theme::R_CARD as u8);
+            ui.painter().rect_filled(r, cr, theme::with_alpha(theme::cur().pane, 0.88));
+            ui.painter().rect_stroke(r, cr, egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "Отпусти — файлы лягут на полку", theme::semi(16.0), theme::text());
+        }
+    }
+}
+
 impl eframe::App for VerstakApp {
+    /// Пока файл тащили в другую программу, отпускание кнопки мыши получила она — сообщаем о нём egui
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.release_mouse) {
+            raw.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(-100.0, -100.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerGone);
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.cfg.dock_right {
             [0.0, 0.0, 0.0, 0.0] // прозрачное окно: видно только язычок и панель
@@ -2467,26 +2182,35 @@ impl eframe::App for VerstakApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        if self.cfg.dock_right {
+            crate::platform::no_shadow(frame);
+        }
         // результаты фонового сканирования
         if let Some(rx) = &self.scan_rx {
             match rx.try_recv() {
-                Ok((p, g)) => {
-                    self.projects = p;
-                    self.groups = g;
+                Ok(scan) => {
+                    (self.projects, self.groups, self.places) = (scan.projects, scan.groups, scan.places);
+                    self.scan_cost = self.last_scan.map_or(Duration::ZERO, |t| t.elapsed());
+                    self.have = home::kinds_present(self.projects.iter().chain(&self.places));
+                    self.find_works();
+                    self.scan_gen += 1;
                     self.scan_rx = None;
-                    self.start_indexing();
+                    let c = ctx.clone();
+                    self.index.refresh(&self.projects, self.pdf.as_ref(), move || c.request_repaint());
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
                 Err(mpsc::TryRecvError::Disconnected) => self.scan_rx = None,
             }
         }
         self.poll_background(ctx);
+        self.poll_watch(ctx);
         self.poll_jobs();
         if !self.jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        self.hold_shutdown();
         // ---- фоновый режим: не даём случайно закрыть или свернуть
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2506,11 +2230,7 @@ impl eframe::App for VerstakApp {
         if pressed != 0 {
             let clip = self.clip_hotkey.map(|h| h.id()) == Some(pressed);
             if clip {
-                // Ctrl+Alt+V — сразу во вкладку «Буфер»
-                self.tab = Tab::Clip;
-                if self.cfg.dock_right && self.drawer != Drawer::Open && self.drawer != Drawer::Opening {
-                    self.drawer_open(ctx);
-                }
+                self.show_clip(ctx);
             } else if self.cfg.dock_right {
                 self.drawer_toggle(ctx);
             } else {
@@ -2519,12 +2239,22 @@ impl eframe::App for VerstakApp {
                 self.focus_search = true;
             }
         }
-        // ---- история буфера: опрашиваем текст раз в ~0.7 с (и когда панель свёрнута)
+        // ---- история буфера: раз в ~0.7 с смотрим, не скопировали ли что-то новое (и когда панель свёрнута)
         if self.cfg.clip_history && self.last_clip_poll.elapsed() > Duration::from_millis(700) {
             self.last_clip_poll = Instant::now();
-            if let Some(cb) = &mut self.clipboard {
-                if let Ok(t) = cb.get_text() {
-                    crate::shelf::clip_push(&mut self.clips, &t);
+            let seq = crate::platform::clip_seq();
+            if seq != self.clip_seq {
+                // пароли из менеджеров паролей не запоминаем; буфер занят другой программой — спросим в следующий раз
+                let read = match (crate::platform::clip_private(), &mut self.clipboard) {
+                    (Some(false), Some(cb)) => cb.get_text(),
+                    (None, _) => Err(arboard::Error::ClipboardOccupied),
+                    _ => Err(arboard::Error::ContentNotAvailable),
+                };
+                if let Ok(t) = &read {
+                    crate::shelf::clip_push(&mut self.clips, t);
+                }
+                if !matches!(read, Err(arboard::Error::ClipboardOccupied)) {
+                    self.clip_seq = seq;
                 }
             }
         }
@@ -2535,11 +2265,14 @@ impl eframe::App for VerstakApp {
         let (hovering, dropped): (bool, Vec<PathBuf>) = ctx.input(|i| {
             (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect())
         });
+        // то, что тащили отсюда же и не донесли, на полку не кладём
+        let own = self.dragged_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+        let (hovering, dropped) = if own { (false, Vec::new()) } else { (hovering, dropped) };
         if hovering {
-            self.tab = Tab::Shelf;
             if self.cfg.dock_right && self.drawer == Drawer::Closed {
                 self.drawer_open(ctx);
             }
+            self.tab = Tab::Shelf;
         }
         if !dropped.is_empty() {
             let n = self.shelf.add(dropped);
@@ -2562,44 +2295,39 @@ impl eframe::App for VerstakApp {
             }
         }
         // ---- клавиши навигации забираем до того, как их увидит поле поиска
-        let dialogs = self.new_open
-            || self.settings_open
-            || self.leave.is_some()
-            || self.new_file.is_some()
-            || self.rename.is_some()
-            || self.usb.open
-            || self.github.open
-            || self.help.is_open();
+        let dialogs = self.dialog_open();
         // в редакторе (таблица, Word, текст) стрелки и Enter нужны самому редактору
         let editing = self.viewer.as_ref().is_some_and(|v| v.editable());
+        let menu = egui::Popup::is_any_open(ctx);
+        // в полях нового сниппета Enter — это «дальше» и «добавить», а не выбор строки
+        let snippet = ctx.memory(|m| m.focused()).is_some_and(|f| shelf_ui::SNIPPET_FIELDS.map(egui::Id::unique).contains(&f));
         self.key_left = false;
         self.key_right = false;
-        self.key_ctrl_enter = false;
-        (self.key_down, self.key_up, self.key_enter, self.key_alt) = if dialogs {
-            (false, false, false, None)
-        } else if editing {
-            self.key_ctrl_enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-            (false, false, false, None)
-        } else {
+        self.keys = Keys::default();
+        if !dialogs && !menu && !snippet {
             ctx.input_mut(|i| {
                 use egui::{Key, Modifiers};
-                self.key_ctrl_enter = i.consume_key(Modifiers::COMMAND, Key::Enter);
+                let k = &mut self.keys;
+                k.ctrl_enter = i.consume_key(Modifiers::COMMAND, Key::Enter);
+                if editing {
+                    return;
+                }
+                k.shift_enter = i.consume_key(Modifiers::SHIFT, Key::Enter);
                 if self.viewer.is_some() {
                     self.key_left = i.consume_key(Modifiers::NONE, Key::ArrowLeft);
                     self.key_right = i.consume_key(Modifiers::NONE, Key::ArrowRight);
                 }
-                let d = i.consume_key(Modifiers::NONE, Key::ArrowDown);
-                let u = i.consume_key(Modifiers::NONE, Key::ArrowUp);
-                let e = i.consume_key(Modifiers::NONE, Key::Enter);
-                let mut alt = None;
-                for (n, k) in [(1u8, Key::Num1), (2, Key::Num2), (3, Key::Num3), (4, Key::Num4)] {
-                    if i.consume_key(Modifiers::ALT, k) {
-                        alt = Some(n);
+                k.expand = i.consume_key(Modifiers::ALT, Key::ArrowRight);
+                k.down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                k.up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                k.enter = i.consume_key(Modifiers::NONE, Key::Enter);
+                for (n, key) in [(1u8, Key::Num1), (2, Key::Num2), (3, Key::Num3), (4, Key::Num4)] {
+                    if i.consume_key(Modifiers::ALT, key) {
+                        k.alt = Some(n);
                     }
                 }
-                (d, u, e, alt)
-            })
-        };
+            });
+        }
         // горячие клавиши
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.rescan();
@@ -2611,17 +2339,18 @@ impl eframe::App for VerstakApp {
             self.save_viewer();
         }
         let typing = ctx.memory(|m| m.focused().is_some());
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !settings_ui::recording_hotkey(ctx) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !settings_ui::recording_hotkey(ctx) && !menu {
             if self.help.is_open() {
                 if let Some(crate::help::HelpAct::TourDone) = self.help.close() {
                     self.tour_done();
                 }
             } else if self.github.open && !self.github.busy() {
-                self.github.open = false;
+                self.github.close();
             } else if self.usb.open && !self.usb.busy() {
-                self.usb.open = false;
-            } else if self.leave.is_some() || self.new_file.is_some() || self.rename.is_some() {
+                self.usb.close();
+            } else if self.leave.is_some() || self.outdated.is_some() || self.new_file.is_some() || self.rename.is_some() {
                 self.leave = None;
+                self.outdated = None;
                 self.new_file = None;
                 self.rename = None;
             } else if self.settings_open {
@@ -2655,95 +2384,62 @@ impl eframe::App for VerstakApp {
                 self.drawer_open(ctx);
             }
             self.drawer_logic(ctx);
-            egui::Panel::left("drawer_tab")
-                .exact_size(TAB_W)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| self.draw_tab(ui));
+            self.draw_tab(ui);
             if self.drawer == Drawer::Closed {
                 return; // свёрнуто: в окне только язычок
             }
+            if ui.max_rect().width() < 200.0 {
+                return; // открывается: окно ещё не раздвинулось до ширины панели
+            }
         }
-        // фон: стекло + градиент + свечение
-        let mut bg_rect = ui.max_rect();
-        if self.cfg.dock_right {
-            // фон начинается за колонкой язычка: язычок остаётся виден ручкой на краю панели
-            bg_rect.min.x += TAB_W;
-        }
-        let t = if self.cfg.live_background {
-            // ~20 кадров/с только пока панель видна — фон медленно «дышит»
-            ctx.request_repaint_after(Duration::from_millis(50));
-            ctx.input(|i| i.time) as f32
+        // панель «плавает» со скруглёнными углами; обычное окно занято целиком
+        let full = ui.max_rect();
+        let (panel, radius) = if self.cfg.dock_right {
+            (egui::Rect::from_min_max(full.min + egui::vec2(TAB_W, INSET), full.max - egui::Vec2::splat(INSET)), theme::R_PANEL)
         } else {
-            0.0
+            (full, 0.0)
         };
-        theme::paint_background(ui.painter(), bg_rect, self.cfg.opacity_pct as f32 / 100.0, self.cfg.dock_right, t);
-        let compact = ui.available_width() < 860.0;
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.top_bar(ui, compact);
-            // в просмотре фильтры и вкладки прячем — место отдаём файлу
-            if self.viewer.is_none() {
-                self.tabs_row(ui);
-                if self.tab == Tab::Projects {
-                    self.chips_row(ui);
-                }
-            }
-            ui.add_space(6.0);
-        });
-        if !compact {
-            egui::Panel::left("groups").resizable(true).default_size(210.0).show(ui, |ui| {
-                self.side_panel(ui);
-            });
+        let active = ctx.input(|i| i.focused);
+        if active && !self.active {
+            theme::motion::set_calm(!crate::platform::animations()); // настройку Windows могли поменять, пока нас не было
         }
-        if self.viewer.is_some() {
-            if self.key_left {
-                self.request_leave(Leave::Step(-1));
-            }
-            if self.key_right {
-                self.request_leave(Leave::Step(1));
-            }
-            if self.key_ctrl_enter {
-                if let Some(v) = &self.viewer {
-                    let p = v.path.clone();
-                    self.run_act(Act::Open(p));
-                }
-            }
+        self.active = active;
+        // свет на фоне плывёт, только пока панелью пользуются: окно неактивно — стоит и он, и видеокарта
+        let clock = theme::motion::tick(ctx, active && self.cfg.live_background && !theme::motion::calm());
+        if clock.run {
+            // чаще незачем: свет проходит пару точек в секунду, а процессор и батарея тратятся на каждый кадр
+            ctx.request_repaint_after(Duration::from_millis(66));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.viewer.is_some() {
-                self.viewer_ui(ui);
-            } else {
-                match self.tab {
-                    Tab::Projects => self.project_list(ui),
-                    Tab::Shelf => self.shelf_ui(ui),
-                    Tab::Clip => self.clip_ui(ui),
-                }
-            }
-            // подсветка, пока над окном тащат файлы
-            if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-                let r = ui.max_rect().shrink(6.0);
-                let acc = theme::accent();
-                ui.painter().rect_filled(r, 16.0, egui::Color32::from_black_alpha(150));
-                ui.painter().rect_stroke(r, 16.0, egui::Stroke::new(2.0, acc.a), egui::StrokeKind::Inside);
-                ui.painter().text(
-                    r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Отпусти — файлы лягут на полку",
-                    egui::FontId::new(18.0, theme::semibold()),
-                    theme::TEXT,
-                );
-            }
+        let slip = ctx.animate_value_with_time(egui::Id::unique("slip"), theme::slip(self.scrolled, panel.height()), 0.15);
+        let time = self.cfg.live_background.then_some(clock.t);
+        let backdrop = theme::Backdrop::new(ctx, panel, self.cfg.opacity_pct as f32 / 100.0, time, slip);
+        backdrop.paint(ui.painter(), radius);
+        theme::set_backdrop(ctx, &backdrop);
+        self.backdrop = Some(backdrop);
+        theme::set_panel(ctx, panel);
+        // открыт диалог — колесо листает его, а не список под ним
+        let wheel = self.dialog_open().then(|| ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+            ui.set_clip_rect(panel);
+            self.panel_ui(ui, panel);
         });
+        if let Some(wheel) = wheel {
+            ctx.input_mut(|i| i.smooth_scroll_delta = wheel);
+        }
+        if self.dialog_open() {
+            // диалог открыт: список под ним приглушён и не ловит щелчки
+            ui.interact(panel, ui.scope_id().with("dim"), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(panel, radius, theme::scrim());
+        }
         self.new_project_window(ctx);
         self.settings_window(ctx);
         self.leave_window(ctx);
+        self.outdated_window(ctx);
         self.new_file_window(ctx);
         self.rename_window(ctx);
         self.usb.poll();
         let root = self.cfg.projects_root.clone();
-        self.github.ui(ctx, &root);
+        self.github.ui(ctx, &root, &self.projects);
         if let Some((m, err)) = self.github.msg.take() {
             self.notify(m, err);
         }
@@ -2761,17 +2457,38 @@ impl eframe::App for VerstakApp {
         if std::mem::take(&mut self.usb.rescan) {
             self.rescan();
         }
-        match self.help.ui(ctx) {
-            Some(crate::help::HelpAct::TourDone) => self.tour_done(),
-            Some(crate::help::HelpAct::SetPassword) => {
-                self.tour_done();
-                self.open_settings(Some(SetTab::Data));
-                self.lock_form = Some(settings_ui::LockForm::new(!self.cfg.usb_lock.is_empty()));
-            }
-            None => {}
+        let found = self.scan_rx.is_none().then(|| self.projects.iter().filter(|p| !p.holds_projects).count());
+        // пользовался Верстаком ещё до выбора занятий — один раз спросим, когда панель открыта и ничем не занята
+        let shown = !self.cfg.dock_right || self.drawer == Drawer::Open;
+        let idle = self.viewer.is_none() && self.search.is_empty() && !self.dialog_open();
+        if self.cfg.welcome_seen && !self.cfg.work_asked && shown && idle && self.last_scan.is_some() && self.scan_rx.is_none() {
+            self.help.ask_work();
         }
+        let facts = crate::help::Facts { root: &self.cfg.projects_root, found, works: self.likely_works(), chosen: self.cfg.work.is_some() };
+        for act in self.help.ui(ctx, &facts) {
+            match act {
+                crate::help::HelpAct::TourDone => self.tour_done(),
+                crate::help::HelpAct::Work(works) => self.set_works(works),
+                crate::help::HelpAct::PickFolder => self.pick_root(),
+                crate::help::HelpAct::Folder(p) => self.set_root(p),
+                crate::help::HelpAct::SetPassword => {
+                    self.tour_done();
+                    self.open_settings(Some(SetTab::Data));
+                    self.lock_form = Some(settings_ui::LockForm::new(!self.cfg.usb_lock.is_empty()));
+                }
+            }
+        }
+        let was_ready = self.update.ready();
         if let Some((m, e)) = self.update.tick(self.cfg.check_updates) {
             self.notify(m, e);
+        }
+        if self.update.ready() && !was_ready {
+            // установщик закроет Верстак в ту же секунду — не посреди работы
+            if self.working().is_none() && !self.viewer_dirty() && !self.dialog_open() {
+                self.do_leave(Leave::Update);
+            } else {
+                self.notify("Обновление скачано. Закончишь — нажми «Поставить обновление» над списком", false);
+            }
         }
         self.toast_area(ctx);
     }

@@ -1,5 +1,6 @@
 //! Word (.docx) и таблицы (.xlsx/.xlsm/.xls/.ods/.csv) — для быстрого просмотра и поиска внутри.
 
+use crate::xlsx::Cell;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::HashMap;
@@ -30,38 +31,149 @@ pub struct Sheet {
     pub total: usize,
     /// Ячейки с формулами (строка, столбец) — их правят в Excel, не здесь
     pub formulas: std::collections::HashSet<(usize, usize)>,
+    /// заголовки «умных таблиц» Excel: их текст записан ещё и в описании таблицы, поэтому здесь не правим
+    pub titles: std::collections::HashSet<(usize, usize)>,
 }
 
-/// Разбить строку CSV с учётом кавычек ("10uF,16V" — одно поле). Разделитель — `,` или `;` (русский Excel)
-pub fn csv_fields(line: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
+/// Одна строка таблицы CSV: ячейки и сам текст строки, как он записан в файле
+pub struct Record {
+    pub cells: Vec<String>,
+    pub raw: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Enc {
+    Utf8 { bom: bool },
+    /// так сохраняет CSV русский Excel
+    Cp1251,
+    /// читаем, но не пишем (почему)
+    ViewOnly(&'static str),
+}
+
+/// Файл CSV со всем, что нужно, чтобы записать его обратно таким же
+pub struct Csv {
+    pub rows: Vec<Record>,
+    /// `,` или `;` (русский Excel)
+    pub sep: char,
+    pub enc: Enc,
+    pub nl: &'static str,
+    /// последняя строка кончается переводом строки
+    pub end_nl: bool,
+}
+
+/// Разобрать текст CSV. Кавычки действуют и через перевод строки: ячейка может быть в несколько строк
+pub fn csv_records(text: &str, sep: char) -> Vec<Record> {
+    let mut rows = Vec::new();
+    let (mut cells, mut cur) = (Vec::new(), String::new());
+    let (mut quoted, mut start) = (false, 0);
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                cur.push('"');
-                chars.next();
+            '"' if quoted => {
+                if chars.next_if(|(_, n)| *n == '"').is_some() {
+                    cur.push('"');
+                } else {
+                    quoted = false;
+                }
             }
-            '"' => quoted = !quoted,
-            c if c == sep && !quoted => out.push(std::mem::take(&mut cur).trim().to_string()),
+            // кавычка открывает ячейку только в её начале: в «дисплей 5"» это просто дюймы
+            '"' if cur.trim().is_empty() => {
+                cur.clear();
+                quoted = true;
+            }
+            _ if quoted => cur.push(c),
+            _ if c == sep => cells.push(std::mem::take(&mut cur)),
+            '\n' => {
+                if cur.ends_with('\r') {
+                    cur.pop();
+                }
+                cells.push(std::mem::take(&mut cur));
+                rows.push(Record { cells: std::mem::take(&mut cells), raw: text[start..i].trim_end_matches('\r').to_string() });
+                start = i + 1;
+            }
             _ => cur.push(c),
         }
     }
-    out.push(cur.trim().to_string());
-    out
+    if start < text.len() {
+        cells.push(cur);
+        rows.push(Record { cells, raw: text[start..].to_string() });
+    }
+    rows
+}
+
+/// Одна строка CSV → ячейки без пробелов по краям
+pub fn csv_fields(line: &str, sep: char) -> Vec<String> {
+    csv_records(line, sep).into_iter().next().map(|r| r.cells.iter().map(|c| c.trim().to_string()).collect()).unwrap_or_default()
+}
+
+/// Текст файла и его кодировка. Не UTF-8 — значит, Windows-1251: так пишут русский Excel и старые программы.
+/// В ней у каждого байта своя буква, поэтому `encode` вернёт ровно те же байты.
+pub fn decode(bytes: &[u8]) -> (String, Enc) {
+    let (body, bom) = match encoding_rs::Encoding::for_bom(bytes) {
+        Some((e, n)) if e == encoding_rs::UTF_8 => (&bytes[n..], true),
+        Some((e, _)) => return (e.decode(bytes).0.into_owned(), Enc::ViewOnly("Кодировка UTF-16 — только просмотр")),
+        None => (bytes, false),
+    };
+    if let Ok(t) = std::str::from_utf8(body) {
+        return (t.to_string(), Enc::Utf8 { bom });
+    }
+    // UTF-8 с парой битых байтов: русские буквы в нём всё ещё читаются, а в Windows-1251 вышла бы каша
+    let t = String::from_utf8_lossy(body);
+    let bad = t.matches('\u{FFFD}').count();
+    if bom || t.chars().filter(|c| !c.is_ascii()).count() > bad * 2 {
+        return (t.into_owned(), Enc::ViewOnly("В файле повреждённые символы — только просмотр, чтобы не испортить остальное"));
+    }
+    (encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes).0.into_owned(), Enc::Cp1251)
+}
+
+/// Обратно в байты в той же кодировке
+pub fn encode(text: String, enc: Enc) -> Result<Vec<u8>, String> {
+    match enc {
+        Enc::Utf8 { bom } => Ok(if bom { format!("\u{FEFF}{text}").into_bytes() } else { text.into_bytes() }),
+        Enc::Cp1251 => {
+            let odd = |c: &char| encoding_rs::WINDOWS_1251.encode(c.encode_utf8(&mut [0; 4])).2;
+            match text.chars().find(odd) {
+                Some(c) => Err(format!("Файл в кодировке Windows-1251, символа «{c}» в ней нет — замени его")),
+                None => Ok(encoding_rs::WINDOWS_1251.encode(&text).0.into_owned()),
+            }
+        }
+        Enc::ViewOnly(why) => Err(why.into()),
+    }
+}
+
+pub fn read_csv(p: &Path) -> Result<Csv, String> {
+    let (text, enc) = decode(&std::fs::read(p).map_err(|e| e.to_string())?);
+    let first = text.lines().next().unwrap_or("");
+    let sep = if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Ok(Csv { rows: csv_records(&text, sep), sep, enc, nl, end_nl: text.is_empty() || text.ends_with('\n') })
+}
+
+/// Записать таблицу в том же виде, в каком был файл `was`: кодировка, разделитель, переводы строк.
+/// Строки, которых не касались, остаются в файле буква в букву.
+pub fn write_csv(was: &Csv, rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    let quote = |s: &String| {
+        // пробел по краям тоже в кавычки: иначе другая программа его отбросит
+        if s.contains([was.sep, '"', '\n', '\r']) || s.trim() != s { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.clone() }
+    };
+    let same: HashMap<&[String], &str> = was.rows.iter().map(|r| (r.cells.as_slice(), r.raw.as_str())).collect();
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| same.get(r.as_slice()).map(|raw| raw.to_string()).unwrap_or_else(|| r.iter().map(quote).collect::<Vec<_>>().join(&was.sep.to_string())))
+        .collect();
+    let mut text = lines.join(was.nl);
+    if was.end_nl && !lines.is_empty() {
+        text += was.nl;
+    }
+    encode(text, was.enc)
 }
 
 fn load_csv(p: &Path) -> Result<Vec<Sheet>, String> {
-    let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
-    let first = text.lines().next().unwrap_or("");
-    let sep = if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
-    let all: Vec<&str> = text.lines().collect();
-    let rows = all.iter().take(MAX_ROWS).map(|l| csv_fields(l, sep)).collect();
+    let csv = read_csv(p)?;
+    let total = csv.rows.len();
+    let rows = csv.rows.into_iter().take(MAX_ROWS).map(|r| r.cells).collect();
     let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    Ok(vec![Sheet { name, rows, total: all.len(), formulas: Default::default() }])
+    Ok(vec![Sheet { name, rows, total, formulas: Default::default(), titles: Default::default() }])
 }
 
 pub fn load_table(p: &Path) -> Result<Vec<Sheet>, String> {
@@ -70,6 +182,10 @@ pub fn load_table(p: &Path) -> Result<Vec<Sheet>, String> {
         return load_csv(p);
     }
     let mut wb = calamine::open_workbook_auto(p).map_err(|e| format!("Не удалось открыть таблицу: {e}"))?;
+    let mut titles = match ext(p).as_str() {
+        "xlsx" | "xlsm" => crate::ooxml::Package::open(p).map(|pkg| crate::xlsx::table_titles(&pkg)).unwrap_or_default(),
+        _ => Default::default(),
+    };
     let mut out = Vec::new();
     for name in wb.sheet_names() {
         let Ok(range) = wb.worksheet_range(&name) else { continue };
@@ -95,12 +211,57 @@ pub fn load_table(p: &Path) -> Result<Vec<Sheet>, String> {
                 }
             }
         }
-        out.push(Sheet { name, rows, total, formulas });
+        let titles = titles.remove(&name).unwrap_or_default();
+        out.push(Sheet { name, rows, total, formulas, titles });
     }
     if out.is_empty() {
         return Err("В файле нет листов с данными".into());
     }
     Ok(out)
+}
+
+/// Все строки таблицы, значения без округления — для копий и конвертеров
+pub fn load_typed(p: &Path) -> Result<Vec<(String, Vec<Vec<Cell>>)>, String> {
+    use calamine::Reader as _;
+    if ext(p) == "csv" {
+        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        return Ok(vec![(name, read_csv(p)?.rows.iter().map(|r| r.cells.iter().map(|s| Cell::parse(s)).collect()).collect())]);
+    }
+    let mut wb = calamine::open_workbook_auto(p).map_err(|e| format!("Не удалось открыть таблицу: {e}"))?;
+    let mut out = Vec::new();
+    for name in wb.sheet_names() {
+        let Ok(range) = wb.worksheet_range(&name) else { continue };
+        let (r0, c0) = range.start().map(|(r, c)| (r as usize, c as usize)).unwrap_or((0, 0));
+        let empty = |_| Cell::Text(String::new());
+        let mut rows: Vec<Vec<Cell>> = vec![Vec::new(); r0];
+        rows.extend(range.rows().map(|r| (0..c0).map(empty).chain(r.iter().map(cell_value)).collect()));
+        out.push((name, rows));
+    }
+    if out.is_empty() { Err("В файле нет листов с данными".into()) } else { Ok(out) }
+}
+
+fn cell_value(c: &calamine::Data) -> Cell {
+    use calamine::Data;
+    match c {
+        Data::Int(n) => Cell::Num(*n as f64),
+        Data::Float(n) => Cell::Num(*n),
+        // календарь книги (с 1900 или 1904 года) calamine учитывает сам
+        Data::DateTime(d) if !d.is_duration() && d.as_f64() >= 1.0 => {
+            let (y, m, day, ..) = d.to_ymd_hms_milli();
+            crate::xlsx::day_serial(y.into(), m.into(), day.into()).map(|n| Cell::Date(n + d.as_f64().fract())).unwrap_or(Cell::Num(d.as_f64()))
+        }
+        Data::DateTime(d) => Cell::Time(d.as_f64()),
+        // так хранит даты LibreOffice
+        Data::DateTimeIso(s) => match chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").or_else(|_| chrono::NaiveDateTime::parse_from_str(&format!("{s}T00:00:00"), "%Y-%m-%dT%H:%M:%S")) {
+            Ok(t) => {
+                use chrono::{Datelike, Timelike};
+                let day = crate::xlsx::day_serial(t.year(), t.month(), t.day());
+                day.map(|n| Cell::Date(n + t.num_seconds_from_midnight() as f64 / 86400.0)).unwrap_or(Cell::Text(s.clone()))
+            }
+            Err(_) => Cell::Text(s.clone()),
+        },
+        other => Cell::Text(cell_text(other)),
+    }
 }
 
 fn cell_text(c: &calamine::Data) -> String {
@@ -111,8 +272,10 @@ fn cell_text(c: &calamine::Data) -> String {
         Data::Float(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", *f as i64),
         Data::Float(f) => {
             let s = format!("{f:.6}");
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
+            // 0,0000001 (100 нФ в фарадах) — не ноль: такие числа показываем целиком
+            if s.parse::<f64>().is_ok_and(|r| (r - f).abs() <= f.abs() * 1e-4) { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { f.to_string() }
         }
+        Data::DateTime(d) if d.is_duration() || d.as_f64() < 1.0 => Cell::Time(d.as_f64()).text(),
         Data::DateTime(d) => {
             let (y, m, day, hh, mm, _, _) = d.to_ymd_hms_milli();
             if hh == 0 && mm == 0 {

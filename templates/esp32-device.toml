@@ -1,5 +1,8 @@
-name = "ESP32-устройство"
-description = "Прошивка ESP-IDF + плата KiCad + документация, BOM и релизы"
+name = "ESP32"
+description = "Прошивка на ESP-IDF, плата KiCad, документы, релизы"
+work = ["boards"]
+example = "Датчик протечки"
+ask = ["mcu"]
 
 dirs = [
   "firmware/main",
@@ -17,7 +20,7 @@ readme = '''
 | | |
 |---|---|
 | Клиент | {{client}} |
-| МК | {{mcu}} |
+| Контроллер | {{mcu}} |
 | Срок | {{deadline}} |
 | Создан | {{date}} |
 
@@ -43,6 +46,7 @@ gitignore = '''
 build/
 sdkconfig.old
 managed_components/
+secrets.h
 
 # KiCad
 *-backups/

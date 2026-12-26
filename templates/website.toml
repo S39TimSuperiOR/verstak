@@ -1,0 +1,85 @@
+name = "Сайт"
+description = "Страница, стили и скрипт — открывается сразу, без сборки"
+work = ["code"]
+example = "Страница кофейни"
+
+dirs = [
+  "images",
+]
+
+readme = '''
+# {{name}}
+
+{{description}}
+
+Открой `index.html` в браузере — это и есть сайт.
+
+## Журнал
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+node_modules/
+dist/
+
+# Пароли и ключи
+.env
+.env.*
+!.env.example
+secrets.json
+secrets.yaml
+credentials.json
+*.pem
+*.key
+
+# Редакторы и система
+.vs/
+.idea/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+'''
+
+[[files]]
+path = "index.html"
+content = '''
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{name}}</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>{{name}}</h1>
+    <p>{{description}}</p>
+  </main>
+  <script src="script.js"></script>
+</body>
+</html>
+'''
+
+[[files]]
+path = "style.css"
+content = '''
+body {
+  margin: 0;
+  font: 18px/1.5 system-ui, sans-serif;
+}
+
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 48px 24px;
+}
+'''
+
+[[files]]
+path = "script.js"
+content = '''
+console.log("Сайт открыт");
+'''

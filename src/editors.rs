@@ -21,7 +21,7 @@ pub struct TextView {
     text: String,
     orig: String,
     crlf: bool,
-    bom: bool,
+    enc: office::Enc,
     readonly: Option<String>,
     mtime: Option<SystemTime>,
 }
@@ -36,15 +36,11 @@ impl TextView {
         if bytes.iter().take(8192).any(|b| *b == 0) {
             return Err("Это не текстовый файл".into());
         }
-        let bom = bytes.starts_with(b"\xEF\xBB\xBF");
-        let body = if bom { &bytes[3..] } else { &bytes[..] };
-        let (text, readonly) = match std::str::from_utf8(body) {
-            Ok(s) => (s.to_string(), None),
-            Err(_) => (String::from_utf8_lossy(body).into_owned(), Some("Кодировка не UTF-8 (скорее всего Windows-1251) — только просмотр, чтобы не испортить файл".to_string())),
-        };
+        let (text, enc) = office::decode(&bytes);
+        let readonly = if let office::Enc::ViewOnly(why) = enc { Some(why.to_string()) } else { None };
         let crlf = text.contains("\r\n");
         let text = text.replace("\r\n", "\n");
-        Ok(Self { path: path.to_path_buf(), orig: text.clone(), text, crlf, bom, readonly, mtime: crate::safe::mtime(path) })
+        Ok(Self { path: path.to_path_buf(), orig: text.clone(), text, crlf, enc, readonly, mtime: crate::safe::mtime(path) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -55,11 +51,8 @@ impl TextView {
         if let Some(r) = &self.readonly {
             return Err(r.clone());
         }
-        let mut out = if self.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
-        if self.bom {
-            out.insert(0, '\u{FEFF}');
-        }
-        let saved = crate::safe::save(&self.path, out.as_bytes(), self.mtime)?;
+        let out = if self.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
+        let saved = crate::safe::save(&self.path, &office::encode(out, self.enc)?, self.mtime)?;
         if saved == self.path {
             self.orig = self.text.clone();
             self.mtime = crate::safe::mtime(&self.path);
@@ -69,9 +62,12 @@ impl TextView {
 
     pub fn info(&self) -> String {
         let lines = self.text.lines().count();
-        let mut s = format!("{lines} строк");
+        let mut s = theme::plural(lines, "строка", "строки", "строк");
         if self.crlf {
             s += " · CRLF";
+        }
+        if self.enc == office::Enc::Cp1251 {
+            s += " · Windows-1251";
         }
         if self.dirty() {
             s += " · изменён";
@@ -81,15 +77,17 @@ impl TextView {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, zoom: f32) {
         if let Some(r) = &self.readonly {
-            bar_note(ui, r, theme::ORANGE);
+            bar_note(ui, r, theme::orange());
         }
         let mono = !matches!(office::ext(&self.path).as_str(), "txt" | "md" | "markdown" | "log");
         let font = if mono { egui::FontId::monospace(13.0 * zoom) } else { egui::FontId::proportional(14.0 * zoom) };
+        // поле занимает всю высоту панели, а не обрывается посередине
+        let rows = (ui.available_height() - 8.0) / ui.ctx().fonts_mut(|f| f.row_height(&font));
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let mut te = egui::TextEdit::multiline(&mut self.text)
                 .font(font)
                 .desired_width(f32::INFINITY)
-                .desired_rows(30)
+                .desired_rows(rows.max(4.0) as usize)
                 .lock_focus(true)
                 .interactive(self.readonly.is_none());
             if mono {
@@ -104,7 +102,7 @@ impl TextView {
 
 #[derive(Clone, Copy, PartialEq)]
 enum TableFmt {
-    Csv { sep: char, bom: bool, crlf: bool },
+    Csv(office::Enc),
     Xlsx,
     /// .xls/.xlsb/.ods — читаем, но пишем только копию в .xlsx
     Foreign,
@@ -139,13 +137,7 @@ impl TableView {
     pub fn load(path: &Path) -> Result<Self, String> {
         let sheets = office::load_table(path)?;
         let fmt = match office::ext(path).as_str() {
-            "csv" => {
-                let bytes = std::fs::read(path).unwrap_or_default();
-                let text = String::from_utf8_lossy(&bytes);
-                let first = text.lines().next().unwrap_or("");
-                let sep = if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
-                TableFmt::Csv { sep, bom: bytes.starts_with(b"\xEF\xBB\xBF"), crlf: text.contains("\r\n") }
-            }
+            "csv" => TableFmt::Csv(office::read_csv(path)?.enc),
             "xlsx" | "xlsm" => TableFmt::Xlsx,
             _ => TableFmt::Foreign,
         };
@@ -212,6 +204,18 @@ impl TableView {
         self.sheets[self.cur].rows.get(r).and_then(|row| row.get(c)).map(String::as_str).unwrap_or("")
     }
 
+    /// Почему ячейку нельзя править здесь
+    fn locked(&self, at: (usize, usize)) -> Option<&'static str> {
+        let sh = &self.sheets[self.cur];
+        if sh.formulas.contains(&at) {
+            Some("в ячейке формула — правь её в Excel")
+        } else if sh.titles.contains(&at) {
+            Some("заголовок таблицы Excel — переименуй его в Excel")
+        } else {
+            None
+        }
+    }
+
     fn set_cell(&mut self, r: usize, c: usize, v: String) {
         let sh = &mut self.sheets[self.cur];
         while sh.rows.len() <= r {
@@ -238,6 +242,9 @@ impl TableView {
         if self.fmt == TableFmt::Foreign {
             return Err("Этот формат (.xls/.ods) только для чтения — нажми «Копия в .xlsx» и правь её".into());
         }
+        if let TableFmt::Csv(office::Enc::ViewOnly(why)) = self.fmt {
+            return Err(format!("{why}. Нажми «Копия в .xlsx» и правь копию"));
+        }
         if self.truncated {
             return Err(format!("В листе больше {} строк — правь такой файл в Excel", office::MAX_ROWS));
         }
@@ -247,22 +254,7 @@ impl TableView {
     pub fn save(&mut self) -> Result<PathBuf, String> {
         self.editable()?;
         let data = match self.fmt {
-            TableFmt::Csv { sep, bom, crlf } => {
-                let nl = if crlf { "\r\n" } else { "\n" };
-                let q = |s: &str| {
-                    if s.contains([sep, '"', '\n', '\r']) {
-                        format!("\"{}\"", s.replace('"', "\"\""))
-                    } else {
-                        s.to_string()
-                    }
-                };
-                let mut out = if bom { String::from("\u{FEFF}") } else { String::new() };
-                for r in &self.sheets[0].rows {
-                    out += &r.iter().map(|c| q(c)).collect::<Vec<_>>().join(&sep.to_string());
-                    out += nl;
-                }
-                out.into_bytes()
-            }
+            TableFmt::Csv(_) => office::write_csv(&office::read_csv(&self.path)?, &self.sheets[0].rows)?,
             TableFmt::Xlsx => {
                 let pkg = crate::ooxml::Package::open(&self.path)?;
                 let edits: Vec<(String, crate::xlsx::Edits)> = self.sheets.iter().zip(&self.edits).map(|(s, e)| (s.name.clone(), e.clone())).collect();
@@ -286,8 +278,12 @@ impl TableView {
 
     /// Копия .xls/.ods/.csv в новый .xlsx рядом
     fn copy_to_xlsx(&mut self) -> Result<PathBuf, String> {
-        let sheets: Vec<(String, Vec<Vec<String>>)> = self.sheets.iter().map(|s| (s.name.clone(), s.rows.clone())).collect();
-        let data = crate::xlsx::create(&sheets)?;
+        let data = if self.dirty() {
+            crate::xlsx::create(&self.sheets.iter().map(|s| (s.name.clone(), s.rows.clone())).collect::<Vec<_>>())?
+        } else {
+            // из самого файла: на экране числа округлены, а длинный лист показан не весь
+            crate::xlsx::create_cells(&office::load_typed(&self.path)?)?
+        };
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let stem = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let dst = crate::shelf::free_path(dir, &format!("{stem}.xlsx"));
@@ -300,7 +296,8 @@ impl TableView {
         let cols = sh.rows.iter().map(|r| r.len()).max().unwrap_or(0);
         let more = if sh.total > sh.rows.len() { format!(" (показано {})", sh.rows.len()) } else { String::new() };
         let dirty = if self.dirty() { " · изменена" } else { "" };
-        format!("{} строк × {} столбцов{more}{dirty}", sh.rows.len().max(sh.total), cols)
+        let rows = theme::plural(sh.rows.len().max(sh.total), "строка", "строки", "строк");
+        format!("{rows} × {}{more}{dirty}", theme::plural(cols, "столбец", "столбца", "столбцов"))
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -323,7 +320,7 @@ impl TableView {
                 if theme::ghost_button(ui, "+ строка").on_hover_text("Добавить пустую строку в конец").clicked() {
                     let r = self.sheets[self.cur].rows.len().max(1);
                     self.sheets[self.cur].rows.push(Vec::new());
-                    if matches!(self.fmt, TableFmt::Csv { .. }) {
+                    if matches!(self.fmt, TableFmt::Csv(_)) {
                         self.structure = true;
                     }
                     self.filter.clear();
@@ -334,7 +331,8 @@ impl TableView {
                 if theme::ghost_button(ui, "+ столбец").clicked() {
                     self.widths.push(90.0);
                 }
-                if let (TableFmt::Csv { .. }, Some((r, _))) = (self.fmt, self.sel) {
+                // Enter и ↓ уводят и ниже последней строки — там удалять нечего
+                if let (TableFmt::Csv(_), Some((r, _))) = (self.fmt, self.sel.filter(|s| s.0 < self.sheets[0].rows.len())) {
                     if r > 0 && theme::ghost_button(ui, "Удалить строку").on_hover_text(format!("Строка {}", r + 1)).clicked() {
                         self.sheets[0].rows.remove(r);
                         self.structure = true;
@@ -342,7 +340,8 @@ impl TableView {
                         self.key = None;
                     }
                 }
-            } else if self.fmt == TableFmt::Foreign && theme::ghost_button(ui, "Копия в .xlsx").on_hover_text("Сохранить значения в новый файл .xlsx рядом и открыть его").clicked() {
+            }
+            if !matches!(self.fmt, TableFmt::Xlsx) && theme::ghost_button(ui, "Копия в .xlsx").on_hover_text("Сохранить значения в новый файл .xlsx рядом и открыть его").clicked() {
                 match self.copy_to_xlsx() {
                     Ok(p) => self.open_next = Some(p),
                     Err(e) => self.note = Some((e, now)),
@@ -373,11 +372,11 @@ impl TableView {
         }
         ui.horizontal(|ui| {
             let addr = self.sel.map(|(r, c)| crate::xlsx::cell_ref(r, c)).unwrap_or_else(|| "—".into());
-            ui.label(egui::RichText::new(addr).monospace().color(theme::accent().a));
-            let formula = self.sel.map(|s| self.sheets[self.cur].formulas.contains(&s)).unwrap_or(false);
-            let enabled = self.sel.is_some() && can_edit.is_ok() && !formula;
-            let hint = if formula {
-                "в ячейке формула — правь её в Excel"
+            ui.label(egui::RichText::new(addr).monospace().color(theme::accent()));
+            let locked = self.sel.and_then(|s| self.locked(s));
+            let enabled = self.sel.is_some() && can_edit.is_ok() && locked.is_none();
+            let hint = if let Some(why) = locked {
+                why
             } else if let Err(e) = &can_edit {
                 e.as_str()
             } else if self.sel.is_none() {
@@ -402,7 +401,7 @@ impl TableView {
             Some((v, t)) if now - t < 2.5 => v.clone(),
             _ => format!("Строк: {} · клик — выбрать, двойной — править, Ctrl+C — копировать", self.shown.len()),
         };
-        bar_note(ui, &hint, theme::TEXT_2);
+        bar_note(ui, &hint, theme::text_2());
         ui.add_space(4.0);
 
         // --- клавиатура, когда ни одно поле не в фокусе
@@ -440,7 +439,7 @@ impl TableView {
                     ui.ctx().copy_text(v.clone());
                     self.note = Some((format!("Скопировано: {}", v.chars().take(40).collect::<String>()), now));
                 }
-                if del && can_edit.is_ok() && !self.sheets[self.cur].formulas.contains(&(r, c)) {
+                if del && can_edit.is_ok() && self.locked((r, c)).is_none() {
                     self.set_cell(r, c, String::new());
                     self.bar.clear();
                 }
@@ -457,7 +456,7 @@ impl TableView {
             self.widths.push(90.0);
         }
         let sel = self.sel;
-        let accent = theme::accent().a;
+        let accent = theme::accent();
         let mut clicked: Option<(usize, usize, bool)> = None;
         let formulas = &sh.formulas;
         let edited = &self.edits[self.cur];
@@ -468,7 +467,7 @@ impl TableView {
                 ui.painter().rect_stroke(rect.expand(1.0), 3.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
             }
             let first = text.lines().next().unwrap_or("");
-            let mut rt = egui::RichText::new(first).size(12.5).color(theme::TEXT);
+            let mut rt = egui::RichText::new(first).size(12.5).color(theme::text());
             if strong {
                 rt = rt.family(theme::semibold());
             }
@@ -476,8 +475,9 @@ impl TableView {
                 rt = rt.italics();
             }
             if edited.get(&r).is_some_and(|m| m.contains_key(&c)) {
-                rt = rt.color(theme::accent().b);
+                rt = rt.color(theme::orange());
             }
+            ui.add_space(5.0);
             let resp = ui.add(egui::Label::new(rt).truncate().selectable(false).sense(egui::Sense::click()));
             // клик по пустому месту ячейки тоже выбирает её
             let area = ui.interact(rect, ui.scope_id().with(("cell", r, c)), egui::Sense::click());
@@ -509,7 +509,7 @@ impl TableView {
             let header = sh.rows.first().unwrap_or(&empty);
             tb.header(24.0, |mut row| {
                 row.col(|ui| {
-                    ui.label(egui::RichText::new("1").small().color(theme::TEXT_2));
+                    ui.label(egui::RichText::new("1").small().color(theme::text_2()));
                 });
                 for c in 0..ncols {
                     row.col(|ui| draw(ui, 0, c, header.get(c).map(String::as_str).unwrap_or(""), true, &mut clicked));
@@ -520,7 +520,7 @@ impl TableView {
                     let i = self.shown[row.index()];
                     let r = sh.rows.get(i).unwrap_or(&empty);
                     row.col(|ui| {
-                        ui.label(egui::RichText::new((i + 1).to_string()).small().color(theme::TEXT_2));
+                        ui.label(egui::RichText::new((i + 1).to_string()).small().color(theme::text_2()));
                     });
                     for c in 0..ncols {
                         row.col(|ui| draw(ui, i, c, r.get(c).map(String::as_str).unwrap_or(""), false, &mut clicked));
@@ -615,10 +615,10 @@ impl DocView {
             }
         });
         if self.edit.is_some() {
-            bar_note(ui, "Правка текста · Ctrl+S — сохранить · оформление нового текста берётся от соседнего", theme::TEXT_2);
+            bar_note(ui, "Правка текста · Ctrl+S — сохранить · оформление нового текста берётся от соседнего", theme::text_2());
         }
         if let Some(e) = &self.error {
-            bar_note(ui, e, theme::ORANGE);
+            bar_note(ui, e, theme::orange());
         }
         match &mut self.edit {
             None => doc_ui(ui, &self.blocks, zoom),
@@ -653,7 +653,7 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
                     let changed = p.text != p.orig;
                     ui.horizontal_top(|ui| {
                         if p.list {
-                            ui.label(egui::RichText::new("•").color(theme::TEXT_2));
+                            ui.label(egui::RichText::new("•").color(theme::text_2()));
                         }
                         if p.editable {
                             let mut te = egui::TextEdit::multiline(&mut p.text)
@@ -672,8 +672,8 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
                         } else {
                             ui.vertical(|ui| {
                                 ui.set_width(w - 84.0);
-                                ui.label(egui::RichText::new(if p.text.is_empty() { "[картинка]" } else { p.text.as_str() }).size(size).color(theme::TEXT_2));
-                                bar_note(ui, "картинка или поле — этот абзац правится в Word", theme::TEXT_2);
+                                ui.label(egui::RichText::new(if p.text.trim().is_empty() { "[картинка или разрыв страницы]" } else { p.text.as_str() }).size(size).color(theme::text_2()));
+                                bar_note(ui, "картинка, формула, поле или разрыв страницы — этот абзац правится в Word", theme::text_2());
                             });
                         }
                         para_buttons(ui, idx, can_del, &mut insert, &mut delete);
@@ -683,7 +683,7 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
                     if let Item::New { text, list, .. } = &mut m.items[idx] {
                         ui.horizontal_top(|ui| {
                             if *list {
-                                ui.label(egui::RichText::new("•").color(theme::TEXT_2));
+                                ui.label(egui::RichText::new("•").color(theme::text_2()));
                             }
                             fixed(ui, w - 84.0, |ui| {
                                 ui.add(egui::TextEdit::multiline(text).id_salt(("dn", idx)).font(egui::FontId::proportional(14.0 * zoom)).desired_rows(1).desired_width(w - 84.0).hint_text("новый абзац"));
@@ -695,7 +695,7 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
                 Item::Table(rows) => {
                     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                     let col_w = ((w - 40.0) / cols as f32 - 10.0).max(50.0);
-                    egui::Frame::new().fill(Color32::from_white_alpha(10)).stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(28))).corner_radius(8).inner_margin(8).show(ui, |ui| {
+                    egui::Frame::new().fill(theme::film(10)).stroke(egui::Stroke::new(1.0, theme::film(28))).corner_radius(8).inner_margin(8).show(ui, |ui| {
                         egui::ScrollArea::horizontal().id_salt(("dt", idx)).show(ui, |ui| {
                             egui::Grid::new(("dtg", idx)).spacing([6.0, 4.0]).show(ui, |ui| {
                                 for row in &rows {
@@ -706,8 +706,8 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
                                                 ui.add(egui::TextEdit::multiline(&mut c.text).id_salt(("dc", ci)).desired_rows(1).desired_width(col_w).font(egui::FontId::proportional(13.0 * zoom)));
                                             });
                                         } else {
-                                            ui.add_sized([col_w, 0.0], egui::Label::new(egui::RichText::new(&c.text).color(theme::TEXT_2)).wrap())
-                                                .on_hover_text("В ячейке картинка или вложенная таблица — правь в Word");
+                                            ui.add_sized([col_w, 0.0], egui::Label::new(egui::RichText::new(&c.text).color(theme::text_2())).wrap())
+                                                .on_hover_text("В ячейке картинка, формула или вложенная таблица — правь в Word");
                                         }
                                     }
                                     ui.end_row();
@@ -728,11 +728,7 @@ fn doc_edit_ui(ui: &mut egui::Ui, m: &mut crate::docx::Model, zoom: f32) {
         m.delete(i);
     }
     if let Some(i) = insert {
-        if i == usize::MAX {
-            m.insert_after(usize::MAX);
-        } else {
-            m.insert_after(i);
-        }
+        m.insert_after(i);
     }
 }
 
@@ -761,7 +757,7 @@ pub fn doc_ui(ui: &mut egui::Ui, blocks: &[office::Block], zoom: f32) {
         ui.set_max_width(w);
         ui.spacing_mut().item_spacing.y = 6.0;
         if blocks.is_empty() {
-            bar_note(ui, "Документ пустой — нажми «Редактировать»", theme::TEXT_2);
+            bar_note(ui, "Документ пустой — нажми «Редактировать»", theme::text_2());
         }
         for b in blocks {
             match b {
@@ -775,14 +771,14 @@ pub fn doc_ui(ui: &mut egui::Ui, blocks: &[office::Block], zoom: f32) {
                     ui.add_space(gap);
                     let mut job = LayoutJob { wrap: egui::text::TextWrapping { max_width: w, ..Default::default() }, ..Default::default() };
                     if *list {
-                        job.append("•  ", 6.0, TextFormat { font_id: egui::FontId::proportional(size * zoom), color: theme::TEXT_2, ..Default::default() });
+                        job.append("•  ", 6.0, TextFormat { font_id: egui::FontId::proportional(size * zoom), color: theme::text_2(), ..Default::default() });
                     }
                     for r in runs {
                         let family = if r.bold || *level > 0 { theme::semibold() } else { egui::FontFamily::Proportional };
                         job.append(
                             &r.text.replace('\t', "    "),
                             0.0,
-                            TextFormat { font_id: egui::FontId::new(size * zoom, family), color: theme::TEXT, italics: r.italic, ..Default::default() },
+                            TextFormat { font_id: egui::FontId::new(size * zoom, family), color: theme::text(), italics: r.italic, ..Default::default() },
                         );
                     }
                     ui.label(job);
@@ -792,8 +788,8 @@ pub fn doc_ui(ui: &mut egui::Ui, blocks: &[office::Block], zoom: f32) {
                     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                     let col_w = ((w - 24.0) / cols as f32 - 10.0).max(40.0);
                     egui::Frame::new()
-                        .fill(Color32::from_white_alpha(10))
-                        .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(28)))
+                        .fill(theme::film(10))
+                        .stroke(egui::Stroke::new(1.0, theme::film(28)))
                         .corner_radius(8)
                         .inner_margin(10)
                         .show(ui, |ui| {
@@ -802,7 +798,7 @@ pub fn doc_ui(ui: &mut egui::Ui, blocks: &[office::Block], zoom: f32) {
                                     for (ri, r) in rows.iter().enumerate() {
                                         for c in 0..cols {
                                             let t = r.get(c).map(String::as_str).unwrap_or("");
-                                            let rt = egui::RichText::new(t).size(13.0 * zoom).color(theme::TEXT);
+                                            let rt = egui::RichText::new(t).size(13.0 * zoom).color(theme::text());
                                             let rt = if ri == 0 { rt.family(theme::semibold()) } else { rt };
                                             ui.allocate_ui_with_layout(egui::vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                                                 ui.set_width(col_w);
@@ -943,12 +939,44 @@ mod tests {
         assert_eq!(saved, p);
         assert_eq!(std::fs::read(&p).unwrap(), "\u{FEFF}a=1\r\nb=2\r\nc=3\r\n".as_bytes());
         assert!(!t.dirty());
-        // не UTF-8 — только чтение
+        // Windows-1251: читаем по-русски и сохраняем в ней же
         let q = d.join("old.txt");
         std::fs::write(&q, [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]).unwrap();
         let mut t = TextView::load(&q).unwrap();
+        assert_eq!(t.text, "Привет");
+        t.text.push('!');
+        t.save().unwrap();
+        assert_eq!(std::fs::read(&q).unwrap(), [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, b'!']);
+        // UTF-8 с битым байтом — это не Windows-1251: показываем, но не правим
+        std::fs::write(&q, [&"Журнал работы".as_bytes()[..], &[0xFF]].concat()).unwrap();
+        let mut t = TextView::load(&q).unwrap();
+        assert!(t.text.starts_with("Журнал работы"));
         t.text.push('x');
         assert!(t.save().is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn csv_keeps_russian_letters_and_untouched_rows() {
+        let d = std::env::temp_dir().join(format!("verstak_csv1251_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("ведомость.csv");
+        let cp = |s: &str| encoding_rs::WINDOWS_1251.encode(s).0.into_owned();
+        // ячейка в две строки, дюймы без кавычек, лишние пробелы — всё это не наше дело
+        let head = "Обозначение;Название;Прим.\r\n R1 ;резистор;\"первая\r\nвторая\"\r\nДисплей 5\";шт;\"\"\r\n";
+        std::fs::write(&p, cp(&format!("{head}C1;конденсатор;x"))).unwrap();
+        let mut t = TableView::load(&p).unwrap();
+        assert_eq!(t.sheets[0].rows.len(), 4);
+        assert_eq!(t.cell(1, 2), "первая\r\nвторая");
+        assert_eq!(t.cell(2, 0), "Дисплей 5\"");
+        t.set_cell(3, 1, "дроссель; 10 мкГн".into());
+        t.save().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), cp(&format!("{head}C1;\"дроссель; 10 мкГн\";x")));
+        // в этой кодировке нет «Ω»: лучше отказ, чем «?» в файле
+        t.set_cell(3, 2, "10 Ω".into());
+        assert!(t.save().unwrap_err().contains('Ω'));
+        assert_eq!(std::fs::read(&p).unwrap(), cp(&format!("{head}C1;\"дроссель; 10 мкГн\";x")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

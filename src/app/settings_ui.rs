@@ -41,10 +41,25 @@ impl LockForm {
 /// Ширина колонки с подписями (в широком окне)
 const LABEL_W: f32 = 140.0;
 
-/// Пояснение мелким серым текстом
-fn hint(ui: &mut egui::Ui, text: &str) {
-    if !text.is_empty() {
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(theme::TEXT_2)).wrap());
+/// Список найденных на компьютере программ и «выбрать свою». `value` — как хранится в настройках, `empty` — что значит пустое
+fn program_combo(ui: &mut egui::Ui, id: &str, value: &mut String, empty: &str, found: &[(String, String)], title: &str) {
+    let own = || PathBuf::from(value.trim().trim_matches('"')).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let current = if value.trim().is_empty() { empty.to_string() } else { found.iter().find(|(_, v)| v == value).map(|(n, _)| n.clone()).unwrap_or_else(own) };
+    let mut pick = false;
+    theme::combo(id, ui.available_width().min(260.0), current).show_ui(ui, |ui| {
+        ui.selectable_value(value, String::new(), empty);
+        for (name, v) in found {
+            ui.selectable_value(value, v.clone(), name);
+        }
+        if cfg!(windows) {
+            ui.separator();
+            pick = ui.selectable_label(false, "Выбрать программу…").clicked();
+        }
+    });
+    if pick {
+        if let Some(p) = crate::platform::pick_program(title) {
+            *value = p.display().to_string();
+        }
     }
 }
 
@@ -52,14 +67,14 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 fn row(ui: &mut egui::Ui, label: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
     let narrow = ui.available_width() < 420.0;
     if narrow {
-        ui.label(egui::RichText::new(label).color(theme::TEXT_2));
+        theme::section(ui, label);
         ui.horizontal_wrapped(|ui| add(ui));
-        hint(ui, help);
+        theme::hint(ui, help);
     } else {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(LABEL_W, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_size(egui::vec2(LABEL_W, 28.0));
-                ui.label(egui::RichText::new(label).color(theme::TEXT_2));
+                ui.label(egui::RichText::new(label).color(theme::text_2()));
             });
             ui.vertical(|ui| {
                 ui.allocate_ui_with_layout(
@@ -70,18 +85,11 @@ fn row(ui: &mut egui::Ui, label: &str, help: &str, add: impl FnOnce(&mut egui::U
                         add(ui)
                     },
                 );
-                hint(ui, help);
+                theme::hint(ui, help);
             });
         });
     }
-    ui.add_space(14.0);
-}
-
-/// Заголовок группы внутри раздела
-fn group(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(text).size(11.5).strong().color(theme::accent().a));
-    ui.add_space(8.0);
+    ui.add_space(12.0);
 }
 
 /// Сочетание клавиш из нажатия: «Ctrl+Alt+Space». Только то, что понимает global-hotkey.
@@ -195,6 +203,14 @@ impl VerstakApp {
         }
         self.settings_autostart_was = self.settings_draft.autostart;
         self.settings_root_text = self.cfg.projects_root.display().to_string();
+        self.editors = actions::editors();
+        self.has_git = crate::git::git_exe().is_some();
+        if let Some(e) = &self.editor {
+            self.settings_draft.editor_cmd = e.cmd.clone(); // выбранного может не быть на этом компьютере — показываем тот, что работает
+            if !self.editors.iter().any(|x| x.cmd == e.cmd) {
+                self.editors.push(e.clone()); // свой — рядом с найденными
+            }
+        }
         if let Some(t) = tab {
             self.settings_tab = t;
         }
@@ -207,22 +223,23 @@ impl VerstakApp {
         let f = self.lock_form.as_mut()?;
         let mut done = None;
         let mut close = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            let field = |ui: &mut egui::Ui, label: &str, v: &mut String| {
+        theme::card_frame(ui, |ui| {
+            ui.add_space(6.0);
+            let field = |ui: &mut egui::Ui, hint: &str, v: &mut String| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([120.0, 22.0], egui::Label::new(egui::RichText::new(label).color(theme::TEXT_2)));
-                    ui.add(egui::TextEdit::singleline(v).password(true).desired_width(200.0));
+                    ui.add_space(8.0);
+                    ui.add(egui::TextEdit::singleline(v).password(true).hint_text(hint.to_string()).desired_width((ui.available_width() - 12.0).min(280.0)));
                 });
             };
             if f.has {
-                field(ui, "Текущий", &mut f.old);
+                field(ui, "Текущий пароль", &mut f.old);
             }
             if !f.remove {
-                field(ui, "Новый", &mut f.new1);
-                field(ui, "Ещё раз", &mut f.new2);
+                field(ui, "Новый пароль, от 8 символов", &mut f.new1);
+                field(ui, "Новый пароль ещё раз", &mut f.new2);
             }
             if let Some(e) = &f.err {
-                ui.label(egui::RichText::new(e).color(theme::RED).size(12.0));
+                ui.label(egui::RichText::new(e).color(theme::red()).size(12.0));
             }
             ui.horizontal(|ui| {
                 let label = if f.remove { "Убрать пароль" } else { "Сохранить пароль" };
@@ -234,8 +251,8 @@ impl VerstakApp {
                     } else if f.remove {
                         self.cfg.usb_lock.clear();
                         done = Some("Пароль Верстака убран".to_string());
-                    } else if f.new1.chars().count() < crate::backup::MIN_PASSWORD {
-                        f.err = Some(format!("Не короче {} символов", crate::backup::MIN_PASSWORD));
+                    } else if let Some(e) = crate::backup::password_problem(&f.new1) {
+                        f.err = Some(e);
                     } else if f.new1 != f.new2 {
                         f.err = Some("Пароли не совпадают".into());
                     } else {
@@ -253,7 +270,7 @@ impl VerstakApp {
                 }
             });
             if !f.remove {
-                hint(ui, "Запомни его: на новом компьютере без этого пароля проекты с флешки не загрузить.");
+                theme::hint(ui, "Запомни его: на новом компьютере без этого пароля проекты с флешки не загрузить.");
             }
         });
         ui.add_space(12.0);
@@ -276,71 +293,92 @@ impl VerstakApp {
         let d = &mut self.settings_draft;
         match self.settings_tab {
             SetTab::Main => {
-                row(ui, "Папка проектов", "Здесь Верстак ищет проекты: каждая папка внутри — проект или группа проектов.", |ui| {
-                    let w = (ui.available_width() - if cfg!(windows) { 104.0 } else { 0.0 }).max(140.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.settings_root_text).desired_width(w));
+                let works = d.work.as_ref().map_or(self.works, |w| Works::from_ids(w));
+                let how = if d.work.is_none() && !works.is_empty() { " Отмечено то, что видно по твоим проектам." } else { "" };
+                let help = format!("Можно несколько. Под это подстраиваются шаблоны, порядок фильтров, «Свежее» и подсказки, а файлы видны и открываются любые.{how}");
+                row(ui, "Чем занимаешься", &help, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for w in Work::ALL {
+                        if theme::chip_icon(ui, w.icon(), w.name(), works.has(w)).on_hover_text(w.about()).clicked() {
+                            d.work = Some(works.toggled(w).ids());
+                        }
+                    }
+                });
+                row(ui, "Папка проектов", "Здесь Верстак ищет проекты: каждая папка внутри — проект или группа проектов. Папки, чьё имя начинается с «_» или с точки, он пропускает.", |ui| {
+                    let button = if cfg!(windows) { theme::button_width(ui, "Выбрать…") + ui.spacing().item_spacing.x } else { 0.0 };
+                    ui.add(egui::TextEdit::singleline(&mut self.settings_root_text).desired_width((ui.available_width() - button).max(120.0)));
                     if cfg!(windows) && theme::ghost_button(ui, "Выбрать…").clicked() {
-                        if let Some(p) = crate::platform::pick_folder(&self.settings_root_text) {
+                        if let Some(p) = crate::platform::pick_folder("Папка проектов", &PathBuf::from(self.settings_root_text.trim())) {
                             self.settings_root_text = p.display().to_string();
                         }
                     }
                 });
-                row(
-                    ui,
-                    "Редактор кода",
-                    "Чем открывать проект кнопкой редактора: code — VS Code, cursor — Cursor или полный путь к программе. Пусто — Проводник.",
-                    |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.editor_cmd).hint_text("code").desired_width(180.0));
-                        let prog = d.editor_cmd.trim();
-                        if !prog.is_empty() {
-                            let first = prog.trim_matches('"').split(['"', ' ']).next().unwrap_or("");
-                            if actions::find_program(first).is_some() {
-                                ui.label(egui::RichText::new("найден").color(theme::GREEN).size(12.0));
-                            } else {
-                                ui.label(egui::RichText::new("не найден").color(theme::ORANGE).size(12.0));
-                            }
-                        }
-                    },
-                );
-                row(ui, "Новые проекты", "Чтобы сразу вести версии (нужен установленный Git).", |ui| {
-                    ui.checkbox(&mut d.git_init, "Создавать git-репозиторий");
+                if works.on(Work::Code) || works.on(Work::Boards) {
+                    row(ui, "Редактор кода", "Кнопка редактора — у проектов с кодом и у исходников.", |ui| {
+                        let found: Vec<(String, String)> = self.editors.iter().map(|e| (e.name.clone(), e.cmd.clone())).collect();
+                        program_combo(ui, "editor", &mut d.editor_cmd, "Не нужен", &found, "Редактор кода");
+                    });
+                }
+                if works.on(Work::Models) {
+                    row(ui, "Слайсер", "Сюда уходят модели по кнопке «В слайсер». Остальные найденные — в меню файла.", |ui| {
+                        let found: Vec<(String, String)> = self.slicers.iter().map(|s| (s.name.clone(), s.setting())).collect();
+                        program_combo(ui, "slicer", &mut d.slicer, "Как в Windows (открывает STL)", &found, "Программа-слайсер");
+                    });
+                }
+                row(ui, "Свежее", "Скачал файл — он появится в «Свежем» и в поиске рядом с проектами.", |ui| {
+                    ui.checkbox(&mut d.fresh_places, "Показывать «Загрузки» и рабочий стол");
                 });
+                if self.has_git || works.on(Work::Code) || works.on(Work::Boards) {
+                    row(ui, "Новые проекты", "Чтобы сразу вести версии (нужен установленный Git).", |ui| {
+                        ui.checkbox(&mut d.git_init, "Создавать git-репозиторий");
+                    });
+                }
                 row(ui, "Запуск", "Язычок появится сам после включения компьютера.", |ui| {
                     ui.checkbox(&mut d.autostart, "Вместе с Windows");
                 });
             }
             SetTab::Look => {
-                row(ui, "Цвет", "", |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    for (id, name, _) in theme::ACCENTS.iter() {
-                        if theme::chip(ui, name, d.accent == *id).clicked() {
-                            d.accent = id.to_string();
-                            theme::set_accent(id); // предпросмотр сразу
-                            theme::apply_visuals(ui.ctx());
+                // темы — картинками: что получится, видно до щелчка
+                let mut pick = None;
+                let w = ui.available_width();
+                let cols = if w >= 440.0 { theme::THEMES.len() } else { 3 };
+                let each = ((w - 10.0 * (cols - 1) as f32 - 4.0) / cols as f32).floor();
+                ui.add_space(3.0);
+                for line in theme::THEMES.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.add_space(2.0);
+                        for t in line {
+                            if theme::theme_card(ui, t, d.accent == t.id, each).clicked() {
+                                pick = Some(t.id);
+                            }
                         }
-                    }
-                });
-                row(ui, "Живой фон", "Пятна света медленно плывут, пока панель открыта. Чуть больше работы видеокарте.", |ui| {
+                    });
+                }
+                ui.add_space(8.0);
+                if let Some(id) = pick {
+                    d.accent = id.into();
+                    theme::set(id); // предпросмотр сразу
+                    theme::apply_visuals(ui.ctx());
+                }
+                row(ui, "Живой фон", "Свет медленно плывёт, а по главной кнопке изредка пробегает блик. Панель закрыта или неактивна — всё стоит и не тратит батарею.", |ui| {
                     ui.checkbox(&mut d.live_background, "Включить");
                 });
-                row(ui, "Плотность фона", "Меньше — сквозь панель виден рабочий стол (лучше всего вместе со стеклом Windows).", |ui| {
-                    ui.add(egui::Slider::new(&mut d.opacity_pct, 50..=100).suffix(" %"));
+                row(ui, "Плотность фона", "Меньше — сквозь Верстак виден рабочий стол.", |ui| {
+                    theme::slider(ui, &mut d.opacity_pct, 50..=100, " %");
                 });
-                row(ui, "Стекло Windows", "Размытие того, что под панелью. На слабых компьютерах лучше выключить.", |ui| {
-                    egui::ComboBox::from_id_salt("effect")
-                        .width(200.0)
-                        .selected_text(match d.effect.as_str() {
-                            "blur" => "Размытие",
-                            "acrylic" => "Акрил",
-                            "mica" => "Mica (Windows 11)",
-                            _ => "Выключено",
-                        })
-                        .show_ui(ui, |ui| {
-                            for (id, name) in [("none", "Выключено"), ("blur", "Размытие"), ("acrylic", "Акрил"), ("mica", "Mica (Windows 11)")] {
+                // у панели Windows размывала бы и прозрачные поля вокруг неё — углы стали бы квадратными
+                if !d.dock_right {
+                    row(ui, "Стекло Windows", "Размытие того, что под окном. Видно, когда плотность фона меньше 100 %.", |ui| {
+                        const ALL: [(&str, &str); 4] = [("none", "Выключено"), ("blur", "Размытие"), ("acrylic", "Акрил"), ("mica", "Mica (Windows 11)")];
+                        let cur = ALL.iter().find(|e| e.0 == d.effect).unwrap_or(&ALL[0]).1;
+                        theme::combo("effect", 200.0, cur).show_ui(ui, |ui| {
+                            for (id, name) in ALL {
                                 ui.selectable_value(&mut d.effect, id.to_string(), name);
                             }
                         });
-                });
+                    });
+                }
             }
             SetTab::Panel => {
                 row(ui, "Вид окна", "", |ui| {
@@ -351,7 +389,7 @@ impl VerstakApp {
                 });
                 if d.dock_right {
                     row(ui, "Ширина панели", "Доля ширины экрана. В просмотре файла панель можно временно растянуть.", |ui| {
-                        ui.add(egui::Slider::new(&mut d.dock_width_pct, 20..=50).suffix(" %"));
+                        theme::slider(ui, &mut d.dock_width_pct, 20..=50, " %");
                     });
                     row(ui, "Экран", "Если мониторов несколько: язычок у правого края самого правого из них или на основном экране.", |ui| {
                         ui.vertical(|ui| {
@@ -360,7 +398,7 @@ impl VerstakApp {
                         });
                     });
                     row(ui, "Язычок", "Высота язычка у правого края: 0 % — вверху, 100 % — внизу.", |ui| {
-                        ui.add(egui::Slider::new(&mut d.tab_pos_pct, 5..=95).suffix(" %"));
+                        theme::slider(ui, &mut d.tab_pos_pct, 5..=95, " %");
                     });
                     row(ui, "Автоскрытие", "Кликнул в другую программу — панель уезжает обратно.", |ui| {
                         ui.checkbox(&mut d.hide_on_blur, "Прятать панель");
@@ -386,14 +424,9 @@ impl VerstakApp {
                         ui.checkbox(&mut d.clip_history, "Запоминать скопированный текст");
                     },
                 );
-                group(ui, "ВНУТРИ ВЕРСТАКА");
-                egui::Grid::new("keys_help").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                    for (k, what) in crate::help::SHORTCUTS {
-                        ui.label(egui::RichText::new(*k).monospace().color(theme::TEXT));
-                        ui.label(egui::RichText::new(*what).color(theme::TEXT_2));
-                        ui.end_row();
-                    }
-                });
+                theme::section(ui, "Внутри Верстака");
+                ui.add_space(4.0);
+                crate::help::shortcuts(ui);
             }
             SetTab::Data => {
                 let has_lock = !self.cfg.usb_lock.is_empty();
@@ -403,9 +436,9 @@ impl VerstakApp {
                     "Без него нельзя выгрузить проекты на флешку через Верстак; им же шифруется архив. Это защита кнопки «Флешка» — саму папку проектов можно скопировать и Проводником, от этого спасает только пароль на вход в Windows.",
                     |ui| {
                         if has_lock {
-                            ui.label(egui::RichText::new("задан").color(theme::GREEN));
+                            ui.label(egui::RichText::new("задан").color(theme::green()));
                         } else {
-                            ui.label(egui::RichText::new("не задан").color(theme::ORANGE));
+                            ui.label(egui::RichText::new("не задан").color(theme::orange()));
                         }
                         if self.lock_form.is_none() {
                             if theme::ghost_button(ui, if has_lock { "Сменить…" } else { "Задать…" }).clicked() {
@@ -452,7 +485,7 @@ impl VerstakApp {
                     }
                 });
                 if let Some(s) = self.update.status_text() {
-                    ui.label(egui::RichText::new(s).size(12.0).color(theme::TEXT_2));
+                    ui.label(egui::RichText::new(s).size(12.0).color(theme::text_2()));
                     ui.add_space(8.0);
                 }
                 row(ui, "Настройки и журнал", "", |ui| {
@@ -466,8 +499,8 @@ impl VerstakApp {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    theme::logo(ui);
-                    ui.label(egui::RichText::new(format!("Верстак {}", env!("CARGO_PKG_VERSION"))).strong());
+                    theme::logo(ui, false, false);
+                    ui.label(egui::RichText::new(format!("Верстак {}", env!("CARGO_PKG_VERSION"))).font(theme::semi(13.0)));
                     if theme::ghost_button(ui, "Что умеет Верстак").clicked() {
                         self.help.show_features();
                     }
@@ -483,58 +516,41 @@ impl VerstakApp {
         if !self.settings_open {
             return;
         }
-        let mut open = true;
         let mut save = false;
         let mut quit = false;
         let mut open_usb: Option<bool> = None;
-        // окно не шире и не выше панели; страница длиннее окна — прокручивается
-        let area = ctx.content_rect();
-        let win_w = (area.width() - 48.0).clamp(300.0, 560.0);
-        let win_h = (area.height() - 60.0).clamp(320.0, 600.0);
-        egui::Window::new("Настройки")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([win_w, win_h])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let open = theme::dialog(ctx, "Настройки", 560.0, Some(600.0), |ui| {
+            let names: Vec<&str> = SetTab::ALL.iter().map(|t| t.1).collect();
+            let current = SetTab::ALL.iter().position(|t| t.0 == self.settings_tab).unwrap_or(0);
+            let need: f32 = names.iter().map(|n| theme::button_width(ui, n) + 1.0).sum();
+            if need < ui.available_width() {
+                if let Some(i) = theme::segmented(ui, "tabs", &names, current) {
+                    self.settings_tab = SetTab::ALL[i].0;
+                }
+            } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    for (t, name) in SetTab::ALL {
-                        if theme::chip(ui, name, self.settings_tab == t).clicked() {
-                            self.settings_tab = t;
+                    for (i, (t, name)) in SetTab::ALL.iter().enumerate() {
+                        if theme::chip(ui, name, i == current).clicked() {
+                            self.settings_tab = *t;
                         }
                     }
                 });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(8.0);
-                let body_h = (ui.available_height() - 56.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 8.0);
-                    self.settings_page(ui, &mut open_usb);
-                });
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Сохранить").clicked() {
-                        save = true;
-                    }
-                    if theme::ghost_button(ui, "Отмена").clicked() {
-                        self.settings_open = false;
-                    }
-                    let quit_label = if ui.available_width() < 260.0 { "Выйти" } else { "Выйти из Верстака" };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new(quit_label).color(theme::RED)).frame(false))
-                            .on_hover_text("Полностью закрыть программу до следующего запуска (язычок исчезнет)")
-                            .clicked()
-                        {
-                            quit = true;
-                        }
-                    });
+            }
+            ui.add_space(10.0);
+            let body_h = (ui.available_height() - theme::BTN_H - 16.0).max(120.0);
+            theme::scroll(ui, current, body_h, false, |ui| self.settings_page(ui, &mut open_usb));
+            ui.horizontal(|ui| {
+                save = theme::primary_button(ui, "Сохранить").clicked();
+                if theme::ghost_button(ui, "Отмена").clicked() {
+                    self.settings_open = false;
+                }
+                let label = if ui.available_width() < 170.0 { "Выйти" } else { "Выйти из Верстака" };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    quit = theme::danger_button(ui, label).on_hover_text("Полностью закрыть программу до следующего запуска (язычок исчезнет)").clicked();
                 });
             });
+        });
         if std::mem::take(&mut self.reload_pending) {
             self.reload_templates();
         }
@@ -544,12 +560,7 @@ impl VerstakApp {
         }
         if quit {
             self.close_settings(ctx);
-            if self.usb.busy() {
-                self.notify("Идёт работа с флешкой — дождись окончания или нажми «Отменить»", true);
-                self.usb.show(false);
-                return;
-            }
-            self.request_leave(Leave::Quit);
+            self.quit();
             return;
         }
         if !open {
@@ -572,6 +583,11 @@ impl VerstakApp {
             self.settings_draft.projects_root = root;
             let old = self.cfg.clone();
             self.settings_draft.pinned = self.cfg.pinned.clone(); // закрепы меняются вне настроек
+            self.settings_draft.sort = self.cfg.sort.clone();
+            self.settings_draft.view = self.cfg.view.clone();
+            self.settings_draft.template = self.cfg.template.clone();
+            self.settings_draft.date_prefix = self.cfg.date_prefix;
+            self.settings_draft.work_asked = self.cfg.work_asked;
             self.settings_draft.welcome_seen = self.cfg.welcome_seen;
             self.settings_draft.usb_lock = self.cfg.usb_lock.clone(); // меняется своей кнопкой
             self.cfg = self.settings_draft.clone();
@@ -603,7 +619,13 @@ impl VerstakApp {
             } else {
                 self.apply_window_level(ctx);
             }
-            if old.projects_root != self.cfg.projects_root {
+            self.editor = actions::editor(&self.cfg.editor_cmd);
+            self.find_works();
+            if old.slicer != self.cfg.slicer {
+                self.find_slicers();
+            }
+            if old.projects_root != self.cfg.projects_root || old.fresh_places != self.cfg.fresh_places {
+                self.watch_folders();
                 self.rescan();
             }
         }
@@ -614,7 +636,7 @@ impl VerstakApp {
         self.settings_open = false;
         self.lock_form = None;
         ctx.data_mut(|d| d.remove::<String>(rec_id()));
-        theme::set_accent(&self.cfg.accent);
+        theme::set(&self.cfg.accent);
         theme::apply_visuals(ctx);
         self.register_hotkey();
     }

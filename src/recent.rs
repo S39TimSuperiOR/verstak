@@ -42,11 +42,6 @@ impl Recent {
         push_item(&mut self.items, p, chrono::Local::now().timestamp());
         self.save();
     }
-
-    /// Последние `n`, которые ещё существуют на диске
-    pub fn existing(&self, n: usize) -> Vec<&RecentItem> {
-        self.items.iter().filter(|i| i.path.exists()).take(n).collect()
-    }
 }
 
 fn push_item(items: &mut Vec<RecentItem>, p: &Path, at: i64) {

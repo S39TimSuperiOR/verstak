@@ -1,7 +1,8 @@
 //! Окно «GitHub»: какие проекты на GitHub, «Сохранить версию», первая загрузка в приватный репозиторий.
 //! Список проектов — в файле `<папка проектов>/.verstak-github.toml` (переезжает вместе с проектами).
 
-use crate::git::{self, Account, Finding, Prepared, Status};
+use crate::git::{self, Account, Check, Finding, Status};
+use crate::project::Project;
 use crate::theme;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,7 @@ impl RepoList {
         std::fs::read_to_string(root.join(LIST_FILE)).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let body = format!("# Проекты, которые Верстак ведёт на GitHub (правится из окна «GitHub»)\n\n{}", toml::to_string_pretty(self).map_err(|e| e.to_string())?);
-        std::fs::write(root.join(LIST_FILE), body).map_err(|e| e.to_string())
+        crate::safe::save_toml(&root.join(LIST_FILE), self, "# Проекты, которые Верстак ведёт на GitHub (правится из окна «GitHub»)\n\n")
     }
 }
 
@@ -47,13 +47,18 @@ pub fn abs(root: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// Путь для списка: относительно папки проектов, а если папка не в ней — полный
+fn rel(root: &Path, dir: &Path) -> String {
+    dir.strip_prefix(root).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.display().to_string())
+}
+
 struct PublishDlg {
     dir: PathBuf,
     name: String,
     description: String,
     created_git: bool,
-    prep_rx: Option<Receiver<Result<Prepared, String>>>,
-    prep: Option<Result<Prepared, String>>,
+    created_ignore: bool,
+    check: Checking,
     restart_history: bool,
     confirm_secrets: bool,
     /// нажали «Загрузить публично» — показываем предупреждение и ждём подтверждения
@@ -63,10 +68,46 @@ struct PublishDlg {
 struct SaveDlg {
     dir: PathBuf,
     message: String,
-    check_rx: Option<Receiver<Result<Vec<Finding>, String>>>,
-    findings: Option<Result<Vec<Finding>, String>>,
+    check: Checking,
     confirm_secrets: bool,
     history: Vec<(String, String, String)>,
+}
+
+/// Проверка файлов перед отправкой: идёт в фоне, потом готовый ответ
+enum Checking {
+    Wait(Receiver<Result<Check, String>>),
+    Done(Result<Check, String>),
+}
+
+impl Checking {
+    fn start(f: impl FnOnce() -> Result<Check, String> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        Checking::Wait(rx)
+    }
+    /// Ответ, если он уже есть
+    fn poll(&mut self) -> Option<&Result<Check, String>> {
+        if let Checking::Wait(rx) = self {
+            match rx.try_recv() {
+                Ok(r) => *self = Checking::Done(r),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => *self = Checking::Done(Err("Проверка файлов прервалась — открой окно ещё раз".into())),
+            }
+        }
+        match self {
+            Checking::Done(r) => Some(r),
+            Checking::Wait(_) => None,
+        }
+    }
+    /// Строки, похожие на пароли, которые человек видел перед подтверждением
+    fn seen(&self) -> Vec<Finding> {
+        match self {
+            Checking::Done(Ok(c)) => c.findings.clone(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 type JobRx = Receiver<Result<String, String>>;
@@ -78,18 +119,77 @@ pub struct GitHubUi {
     pub open: bool,
     account: Option<Result<Account, String>>,
     account_rx: Option<Receiver<Result<Account, String>>>,
+    /// открыто окно входа GitHub
+    signing: bool,
     pub statuses: HashMap<PathBuf, Status>,
     status_rx: Option<Receiver<Vec<(PathBuf, Status)>>>,
     last_refresh: Option<Instant>,
+    /// окно только что открыли — спросить у GitHub, нет ли там нового
+    want_fetch: bool,
     publish: Option<PublishDlg>,
     save: Option<SaveDlg>,
     job: Option<Job>,
-    add_path: String,
     pub msg: Option<(String, bool)>,
 }
 
 fn note(ui: &mut egui::Ui, t: &str, c: egui::Color32) {
-    ui.label(egui::RichText::new(t).small().color(c));
+    ui.add(egui::Label::new(egui::RichText::new(t).small().color(c)).wrap());
+}
+
+/// Карточка во всю ширину окна
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    theme::card_frame(ui, |ui| {
+        egui::Frame::new().inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui)
+        });
+    });
+}
+
+/// Крутилка с подписью: что-то идёт в фоне
+fn waiting(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        note(ui, text, theme::text_2());
+    });
+}
+
+/// Что нашла проверка. Возвращает true, если отправлять нельзя
+fn problems(ui: &mut egui::Ui, c: &Check, sending: bool, confirmed: &mut bool) -> bool {
+    let mut blocked = false;
+    if !c.big.is_empty() && sending {
+        blocked = true;
+        ui.label(egui::RichText::new("Файлы больше 95 МБ — GitHub их не примет, добавь в .gitignore:").color(theme::red()));
+        for (f, s) in c.big.iter().take(8) {
+            note(ui, &format!("{f} ({})", crate::backup::human(*s)), theme::red());
+        }
+    }
+    if !c.nested.is_empty() {
+        ui.label(egui::RichText::new("Внутри есть папки со своим git — их файлы на GitHub не попадут, только ссылка:").color(theme::orange()));
+        for f in c.nested.iter().take(8) {
+            note(ui, f, theme::orange());
+        }
+    }
+    if !c.findings.is_empty() {
+        ui.label(egui::RichText::new(format!("Похоже на пароли ({}):", c.findings.len())).color(theme::orange()));
+        for f in c.findings.iter().take(12) {
+            note(ui, &format!("{}:{}   {}", f.file, f.line, f.text), theme::orange());
+        }
+        if c.findings.len() > 12 {
+            note(ui, &format!("…и ещё {}", c.findings.len() - 12), theme::orange());
+        }
+        if c.findings.iter().any(|f| !f.past()) {
+            note(ui, "Лучше держать их в отдельном файле и вписать его в .gitignore: .env у программы, secrets.h у прошивки.", theme::text_2());
+        }
+        let past = c.findings.iter().any(|f| f.past());
+        if past {
+            note(ui, "Пароль из прошлой версии уйдёт вместе с историей, хотя в файле его уже нет. Смени его там, где он действует, — тогда отправлять можно.", theme::text_2());
+        }
+        ui.checkbox(confirmed, if past { "Проверил: это не пароли или они уже не действуют" } else { "Проверил, это не пароли" });
+        blocked |= !*confirmed;
+    }
+    blocked
 }
 
 impl GitHubUi {
@@ -102,24 +202,37 @@ impl GitHubUi {
         if self.status_rx.is_some() {
             return;
         }
-        if !force && self.last_refresh.is_some_and(|t| t.elapsed().as_secs() < 15) {
+        if !force && !self.want_fetch && self.last_refresh.is_some_and(|t| t.elapsed().as_secs() < 15) {
             return;
         }
         self.last_refresh = Some(Instant::now());
+        let news = std::mem::take(&mut self.want_fetch);
         let dirs: Vec<PathBuf> = RepoList::load(root).repos.iter().map(|r| abs(root, &r.path)).collect();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let v = dirs.into_iter().filter(|d| d.is_dir()).map(|d| (d.clone(), git::status(&d))).collect();
-            let _ = tx.send(v);
+            let all = || dirs.iter().filter(|d| d.is_dir()).map(|d| (d.clone(), git::status(d))).collect::<Vec<_>>();
+            let now = all();
+            let on_gh: Vec<PathBuf> = now.iter().filter(|(_, s)| s.remote.is_some()).map(|(d, _)| d.clone()).collect();
+            if tx.send(now).is_err() || !news || on_gh.is_empty() {
+                return;
+            }
+            // сначала показали то, что известно, теперь спрашиваем GitHub: версии с другого компьютера видны только так
+            std::thread::scope(|s| {
+                for d in &on_gh {
+                    s.spawn(move || git::fetch(d));
+                }
+            });
+            let _ = tx.send(all());
         });
         self.status_rx = Some(rx);
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.status_rx {
-            if let Ok(v) = rx.try_recv() {
-                self.statuses = v.into_iter().collect();
-                self.status_rx = None;
+        while let Some(rx) = &self.status_rx {
+            match rx.try_recv() {
+                Ok(v) => self.statuses = v.into_iter().collect(),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
             }
         }
         if let Some(rx) = &self.account_rx {
@@ -130,13 +243,16 @@ impl GitHubUi {
         }
     }
 
-    fn load_account(&mut self) {
+    /// Узнать, кто вошёл; `login` — сначала показать окно входа GitHub
+    fn load_account(&mut self, login: bool) {
         if self.account_rx.is_some() {
             return;
         }
+        (self.account, self.signing) = (None, login);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(git::account());
+            let signed = if login { git::login() } else { Ok(()) };
+            let _ = tx.send(signed.and_then(|()| git::account()));
         });
         self.account_rx = Some(rx);
     }
@@ -148,39 +264,86 @@ impl GitHubUi {
 
     pub fn show(&mut self) {
         self.open = true;
+        self.want_fetch = true;
         if self.account.is_none() {
-            self.load_account();
+            self.load_account(false);
         }
+    }
+
+    /// Закрыть окно крестиком или Esc: подготовленное к отправке снимается, файлы на диске не трогаются.
+    /// Если загрузка уже идёт — она продолжится, и окно откроется с тем же экраном.
+    pub fn close(&mut self) {
+        self.open = false;
+        if self.job.is_none() {
+            self.cancel_publish();
+            self.cancel_save();
+        }
+    }
+
+    /// Открыть первую загрузку проекта
+    pub fn open_add(&mut self, root: &Path, dir: PathBuf) {
+        self.show();
+        if self.job.is_none() {
+            self.add(root, dir);
+        }
+    }
+
+    /// Папку, которой ещё нет на GitHub, готовим к первой загрузке; уже связанную — берём в список
+    fn add(&mut self, root: &Path, dir: PathBuf) {
+        if root.starts_with(&dir) {
+            self.msg = Some(("Здесь все проекты сразу — выбери папку одного из них".into(), true));
+            return;
+        }
+        let Some(url) = git::status(&dir).remote else {
+            let name = git::repo_name(&dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            self.start_publish(dir, name, String::new());
+            return;
+        };
+        // показываем настоящее имя и говорим, куда уйдут версии
+        let repo = git::repo_slug(&url);
+        self.msg = Some((format!("Эта папка уже связана с репозиторием {repo} — версии пойдут туда"), false));
+        let path = rel(root, &dir);
+        let mut l = RepoList::load(root);
+        if !l.repos.iter().any(|x| x.path == path) {
+            l.repos.push(RepoEntry { path, name: repo.rsplit('/').next().unwrap_or(&repo).to_string(), description: String::new() });
+            let _ = l.save(root);
+        }
+        self.refresh(root, true);
     }
 
     /// Открыть «Сохранить версию» для папки
     pub fn open_save(&mut self, dir: PathBuf) {
         self.show();
-        self.start_save(dir);
+        if self.job.is_none() {
+            self.start_save(dir);
+        }
     }
 
     fn start_save(&mut self, dir: PathBuf) {
-        let (tx, rx) = mpsc::channel();
         let d = dir.clone();
-        std::thread::spawn(move || {
-            let r = (|| {
-                git::stage_all(&d)?;
-                git::scan_staged(&d)
-            })();
-            let _ = tx.send(r);
-        });
         let history = git::log(&dir, 8);
-        self.save = Some(SaveDlg { dir, message: String::new(), check_rx: Some(rx), findings: None, confirm_secrets: false, history });
+        self.save = Some(SaveDlg { dir, message: String::new(), check: Checking::start(move || git::check(&d, false)), confirm_secrets: false, history });
     }
 
     fn start_publish(&mut self, dir: PathBuf, name: String, description: String) {
-        let created_git = !dir.join(".git").exists();
-        let (tx, rx) = mpsc::channel();
+        let (created_git, created_ignore) = (!dir.join(".git").exists(), !dir.join(".gitignore").exists());
         let d = dir.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(git::prepare(&d));
-        });
-        self.publish = Some(PublishDlg { dir, name, description, created_git, prep_rx: Some(rx), prep: None, restart_history: true, confirm_secrets: false, ask_public: false });
+        self.publish = Some(PublishDlg { dir, name, description, created_git, created_ignore, check: Checking::start(move || git::prepare(&d)), restart_history: true, confirm_secrets: false, ask_public: false });
+    }
+
+    /// После неудачи проверяем файлы заново: причина могла быть в них
+    fn check_again(&mut self) {
+        if let Some(s) = &mut self.save {
+            let d = s.dir.clone();
+            s.check = Checking::start(move || git::check(&d, false));
+            s.confirm_secrets = false;
+        }
+        if let Some(p) = &mut self.publish {
+            let d = p.dir.clone();
+            p.check = Checking::start(move || git::prepare(&d));
+            p.confirm_secrets = false;
+            p.ask_public = false;
+        }
     }
 
     fn run_job(&mut self, label: &str, f: impl FnOnce() -> Result<String, String> + Send + 'static, add: Option<(PathBuf, RepoEntry)>) {
@@ -191,7 +354,7 @@ impl GitHubUi {
         self.job = Some((label.to_string(), rx, add));
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, root: &Path) {
+    pub fn ui(&mut self, ctx: &egui::Context, root: &Path, projects: &[Project]) {
         self.poll();
         // закончилась работа (загрузка/сохранение)?
         if let Some((label, rx, add)) = &self.job {
@@ -209,7 +372,10 @@ impl GitHubUi {
                         self.publish = None;
                         self.save = None;
                     }
-                    Err(e) => self.msg = Some((format!("{label}: {e}"), true)),
+                    Err(e) => {
+                        self.msg = Some((format!("{label}: {e}"), true));
+                        self.check_again();
+                    }
                 }
                 self.job = None;
                 self.refresh(root, true);
@@ -220,141 +386,159 @@ impl GitHubUi {
         }
         self.refresh(root, false);
         ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() { 200 } else { 2000 }));
-        let mut open = true;
-        let area = ctx.content_rect();
-        let w = (area.width() - 56.0).clamp(300.0, 560.0);
-        egui::Window::new("GitHub")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([w, (area.height() - 130.0).clamp(300.0, 760.0)])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_max_width(w);
-                    if self.publish.is_some() {
-                        self.publish_ui(ui, root);
-                    } else if self.save.is_some() {
-                        self.save_ui(ui);
-                    } else {
-                        self.list_ui(ui, root);
-                    }
-                });
-            });
-        if !open {
-            self.open = false;
-            self.cancel_publish();
-            if let Some(s) = self.save.take() {
-                git::unstage_all(&s.dir);
+        let title = match (&self.publish, &self.save) {
+            (Some(_), _) => "Загрузить на GitHub",
+            (_, Some(_)) => "Сохранить версию",
+            _ => "GitHub",
+        };
+        let open = theme::dialog(ctx, title, 560.0, None, |ui| {
+            if self.publish.is_some() {
+                self.publish_ui(ui, root);
+            } else if self.save.is_some() {
+                self.save_ui(ui);
+            } else {
+                self.list_ui(ui, root, projects);
             }
+        });
+        if !open {
+            self.close();
+        }
+    }
+
+    fn cancel_save(&mut self) {
+        if let Some(s) = self.save.take() {
+            git::unstage_all(&s.dir);
         }
     }
 
     fn cancel_publish(&mut self) {
         if let Some(p) = self.publish.take() {
-            if self.job.is_some() {
-                return;
-            }
             if p.created_git && !git::status(&p.dir).has_commits {
                 // папку .git, которую создали только что и в которой ещё нет версий, убираем — как будто ничего не было
                 let _ = std::fs::remove_dir_all(p.dir.join(".git"));
             } else {
                 git::unstage_all(&p.dir);
             }
+            if p.created_ignore {
+                git::drop_ignore(&p.dir);
+            }
         }
     }
 
     fn account_line(&mut self, ui: &mut egui::Ui) {
+        let mut ask = None;
         ui.horizontal_wrapped(|ui| match &self.account {
             None => {
                 ui.spinner();
-                note(ui, "Проверяю вход в GitHub…", theme::TEXT_2);
+                note(ui, if self.signing { "Войди в окне GitHub, которое сейчас откроется…" } else { "Проверяю вход в GitHub…" }, theme::text_2());
             }
-            Some(Ok(a)) => {
-                ui.label(egui::RichText::new(format!("Аккаунт: {}", a.login)).strong());
-                note(ui, "все новые репозитории — приватные, видишь только ты", theme::TEXT_2);
-            }
+            Some(Ok(a)) => note(ui, &format!("Аккаунт {} · новые репозитории — приватные, их видишь только ты", a.login), theme::text_2()),
             Some(Err(e)) => {
-                ui.label(egui::RichText::new(e).color(theme::ORANGE));
-                if ui.small_button("Проверить снова").clicked() {
-                    self.account = None;
-                    self.load_account();
+                note(ui, e, theme::orange());
+                if e.starts_with(git::NO_LOGIN) || e == git::OLD_LOGIN {
+                    ask = theme::primary_button(ui, "Войти").clicked().then_some(true);
+                } else {
+                    if e == git::NO_GIT && theme::primary_button(ui, "Скачать Git").on_hover_text(git::GIT_SITE).clicked() {
+                        let _ = open::that_detached(git::GIT_SITE);
+                    }
+                    ask = theme::ghost_button(ui, "Проверить снова").clicked().then_some(false);
                 }
             }
         });
+        if let Some(login) = ask {
+            self.load_account(login);
+        }
     }
 
-    fn list_ui(&mut self, ui: &mut egui::Ui, root: &Path) {
+    fn list_ui(&mut self, ui: &mut egui::Ui, root: &Path, projects: &[Project]) {
         self.account_line(ui);
         if let Some((label, _, _)) = &self.job {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("{label}…"));
-            });
+            waiting(ui, &format!("{label}…"));
         }
         ui.add_space(6.0);
         let list = RepoList::load(root);
         let (on_gh, local): (Vec<_>, Vec<_>) = list.repos.iter().cloned().partition(|r| self.statuses.get(&abs(root, &r.path)).is_some_and(|s| s.remote.is_some()));
+        let busy = self.job.is_some();
         let mut action: Action = None;
 
-        ui.label(egui::RichText::new("На GitHub").strong());
+        theme::section(ui, "На GitHub");
         if on_gh.is_empty() {
-            note(ui, "Пока ничего. Загрузи проект из списка ниже.", theme::TEXT_2);
+            let text = if list.repos.is_empty() {
+                "Пока ничего. Выбери проект — Верстак загрузит его в приватный репозиторий, и у каждой версии будет копия вне этого компьютера."
+            } else if self.statuses.is_empty() {
+                "Смотрю, что уже загружено…"
+            } else {
+                "Пока ничего. Загрузи проект из списка ниже."
+            };
+            note(ui, text, theme::text_2());
         }
         for r in &on_gh {
             let dir = abs(root, &r.path);
             let st = self.statuses.get(&dir).cloned().unwrap_or_default();
-            theme::glass_card(ui, false, |ui| {
+            let repo = st.remote.as_deref().map(git::repo_slug).unwrap_or_default();
+            // папку скопировали вместе с её .git: обе пишут в один репозиторий
+            let twin = on_gh.iter().find(|x| x.path != r.path && self.statuses.get(&abs(root, &x.path)).and_then(|s| s.remote.as_deref()).is_some_and(|u| git::repo_slug(u) == repo));
+            card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(&r.name).strong());
-                    let col = if st.changes.is_empty() && st.ahead == 0 && st.behind == 0 { theme::GREEN } else { theme::ORANGE };
+                    ui.label(egui::RichText::new(&r.name).font(theme::semi(14.0)));
+                    let col = if st.changes.is_empty() && st.ahead == 0 && st.behind == 0 { theme::green() } else { theme::orange() };
                     theme::pill(ui, &st.summary(), col);
                 });
-                note(ui, &r.path, theme::TEXT_2);
+                note(ui, &format!("{} → {repo}", r.path), theme::text_2());
+                if let Some(x) = twin {
+                    note(ui, &format!("В этот же репозиторий отправляется «{}». Если эта папка — копия, отдели её, иначе версии двух проектов смешаются.", x.path), theme::orange());
+                }
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let busy = self.job.is_some();
-                    if ui.add_enabled(!busy, egui::Button::new("Сохранить версию")).on_hover_text("Все изменения — одной версией с описанием, и сразу на GitHub").clicked() {
-                        let d = dir.clone();
-                        action = Some(Box::new(move |s: &mut Self| s.start_save(d)));
-                    }
-                    if st.behind > 0 && ui.add_enabled(!busy, egui::Button::new("Получить с GitHub")).clicked() {
-                        let d = dir.clone();
-                        action = Some(Box::new(move |s: &mut Self| s.run_job("Получаю с GitHub", move || git::pull(&d), None)));
-                    }
-                    if let Some(url) = &st.remote {
-                        if ui.button("Открыть на GitHub").clicked() {
-                            let _ = open::that_detached(url);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        // есть что сохранить — кнопка главная
+                        let b = if st.changes.is_empty() && st.ahead == 0 { theme::ghost_button(ui, "Сохранить версию") } else { theme::primary_button(ui, "Сохранить версию") };
+                        if b.on_hover_text("Все изменения — одной версией с описанием, и сразу на GitHub").clicked() {
+                            let d = dir.clone();
+                            action = Some(Box::new(move |s: &mut Self| s.start_save(d)));
                         }
+                        if st.behind > 0 && theme::primary_button(ui, "Получить").on_hover_text("На GitHub есть версии новее — забрать их сюда").clicked() {
+                            let d = dir.clone();
+                            action = Some(Box::new(move |s: &mut Self| s.run_job("Получаю с GitHub", move || git::pull(&d), None)));
+                        }
+                    });
+                    if let Some(url) = &st.remote {
+                        if theme::ghost_button(ui, "Открыть на GitHub").clicked() {
+                            let _ = open::that_detached(if url.contains("github.com") { format!("https://github.com/{repo}") } else { url.clone() });
+                        }
+                    }
+                    if twin.is_some() && theme::ghost_button(ui, "Отделить").on_hover_text("Только убрать связь с GitHub: файлы и история версий останутся").clicked() {
+                        let d = dir.clone();
+                        action = Some(Box::new(move |s: &mut Self| s.run_job("Отделяю", move || git::unlink(&d), None)));
                     }
                 });
             });
-            ui.add_space(4.0);
         }
 
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Ещё не на GitHub").strong());
-        if local.is_empty() {
-            note(ui, "Все проекты из списка уже на GitHub.", theme::TEXT_2);
+        if !local.is_empty() {
+            ui.add_space(8.0);
+            theme::section(ui, "Ещё не на GitHub");
         }
         for r in &local {
             let dir = abs(root, &r.path);
-            theme::glass_card(ui, false, |ui| {
+            card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(&r.name).strong());
+                    ui.label(egui::RichText::new(&r.name).font(theme::semi(14.0)));
                     if !dir.is_dir() {
-                        theme::pill(ui, "папки нет", theme::RED);
+                        theme::pill(ui, "папки нет", theme::red());
                     }
                 });
-                note(ui, &r.path, theme::TEXT_2);
+                note(ui, &r.path, theme::text_2());
                 if !r.description.is_empty() {
-                    note(ui, &r.description, theme::TEXT_2);
+                    note(ui, &r.description, theme::text_2());
                 }
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(dir.is_dir() && self.job.is_none(), egui::Button::new("Загрузить на GitHub…")).clicked() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled_ui(dir.is_dir() && !busy, |ui| theme::ghost_button(ui, "Загрузить на GitHub…")).inner.clicked() {
                         let (d, n, desc) = (dir.clone(), r.name.clone(), r.description.clone());
                         action = Some(Box::new(move |s: &mut Self| s.start_publish(d, n, desc)));
                     }
-                    if ui.small_button("Убрать из списка").on_hover_text("Только из этого списка — папка и файлы остаются").clicked() {
+                    if theme::text_button(ui, "", "Убрать из списка").on_hover_text("Только из этого списка — папка и файлы остаются").clicked() {
                         let (path, rt) = (r.path.clone(), root.to_path_buf());
                         action = Some(Box::new(move |_s: &mut Self| {
                             let mut l = RepoList::load(&rt);
@@ -364,31 +548,40 @@ impl GitHubUi {
                     }
                 });
             });
-            ui.add_space(4.0);
         }
 
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Добавить проект").strong());
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.add_path).hint_text("путь к папке, например 03_Music_Box\\music_box").desired_width(260.0));
-            if ui.button("Добавить").clicked() {
-                let p = abs(root, self.add_path.trim());
-                if p.is_dir() {
-                    let rel = p.strip_prefix(root).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.display().to_string());
-                    let name = git::repo_name(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                    let mut l = RepoList::load(root);
-                    if !l.repos.iter().any(|x| x.path == rel) {
-                        l.repos.push(RepoEntry { path: rel, name, description: String::new() });
-                        let _ = l.save(root);
-                    }
-                    self.add_path.clear();
-                    self.refresh(root, true);
-                } else {
-                    self.msg = Some(("Такой папки нет".into(), true));
+        theme::section(ui, "Добавить проект");
+        // проекты Верстак уже знает: искать папку в Проводнике не нужно
+        let taken: Vec<PathBuf> = list.repos.iter().map(|r| abs(root, &r.path)).collect();
+        let ours: Vec<&Project> = projects.iter().filter(|p| !p.holds_projects && !taken.iter().any(|d| p.path.starts_with(d) || d.starts_with(&p.path))).collect();
+        let mut picked = None;
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if !ours.is_empty() {
+                    let label = "Выбрать из проектов";
+                    let r = if list.repos.is_empty() { theme::primary_button(ui, label) } else { theme::ghost_button(ui, label) };
+                    egui::Popup::menu(&r).show(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
+                            for p in &ours {
+                                if theme::menu_item(ui, theme::ic::FOLDER, &p.title()).on_hover_text(&p.rel).clicked() {
+                                    picked = Some(p.path.clone());
+                                }
+                            }
+                        });
+                    });
                 }
-            }
+                if theme::ghost_button(ui, "Другая папка…").clicked() {
+                    picked = crate::platform::pick_folder("Папка проекта", root);
+                }
+            });
         });
-        note(ui, "Совет: сохраняй версию каждый раз, когда что-то заработало, — с понятным описанием.", theme::TEXT_2);
+        if let Some(dir) = picked {
+            let rt = root.to_path_buf();
+            action = Some(Box::new(move |s: &mut Self| s.add(&rt, dir)));
+        }
+        note(ui, "Совет: сохраняй версию каждый раз, когда что-то заработало, — с понятным описанием.", theme::text_2());
         if let Some(a) = action {
             a(self);
             self.refresh(root, true);
@@ -397,129 +590,86 @@ impl GitHubUi {
 
     fn publish_ui(&mut self, ui: &mut egui::Ui, root: &Path) {
         let Some(p) = &mut self.publish else { return };
-        if let Some(rx) = &p.prep_rx {
-            if let Ok(r) = rx.try_recv() {
-                p.prep = Some(r);
-                p.prep_rx = None;
-            }
-        }
-        ui.label(egui::RichText::new("Загрузить на GitHub").heading());
-        note(ui, &p.dir.display().to_string(), theme::TEXT_2);
+        let busy = self.job.is_some();
+        note(ui, &p.dir.display().to_string(), theme::text_2());
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Имя репозитория");
-            ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(220.0));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Описание");
-            ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(260.0));
+        ui.add_enabled_ui(!busy, |ui| {
+            theme::hint(ui, "Имя на GitHub");
+            ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(f32::INFINITY));
+            theme::hint(ui, "Описание");
+            ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(f32::INFINITY));
         });
         ui.add_space(6.0);
         let mut ready = false;
-        let mut cancel = false;
-        let mut go = false;
-        match &p.prep {
-            None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    note(ui, "Проверяю файлы и ищу пароли…", theme::TEXT_2);
-                });
-            }
-            Some(Err(e)) => {
-                ui.label(egui::RichText::new(e).color(theme::RED));
-            }
-            Some(Ok(pr)) => {
-                ui.label(format!("Попадёт файлов: {}", pr.files));
-                note(ui, "Не попадут файлы из .gitignore: сборка, логи, архивы, secrets.h…", theme::TEXT_2);
-                let mut blocked = false;
-                if !pr.big.is_empty() {
-                    blocked = true;
-                    ui.label(egui::RichText::new("Файлы больше 95 МБ — GitHub их не примет, добавь в .gitignore:").color(theme::RED));
-                    for (f, s) in &pr.big {
-                        note(ui, &format!("{f} ({})", crate::backup::human(*s)), theme::RED);
-                    }
+        let mut old_history = false;
+        match p.check.poll() {
+            None => waiting(ui, "Проверяю файлы и ищу пароли…"),
+            Some(Err(e)) => note(ui, e, theme::red()),
+            Some(Ok(c)) => {
+                ui.label(format!("Попадёт файлов: {}", c.files));
+                let ignored = if p.created_ignore {
+                    "Добавил в проект файл .gitignore: пароли (.env, secrets.h), скачанные библиотеки и сборка на GitHub не попадут. Его можно поправить."
+                } else {
+                    "Не попадёт то, что перечислено в файле .gitignore проекта."
+                };
+                note(ui, ignored, theme::text_2());
+                let blocked = problems(ui, c, true, &mut p.confirm_secrets);
+                old_history = c.old_history;
+                if old_history {
+                    ui.checkbox(&mut p.restart_history, "Начать историю заново");
+                    note(ui, "Старая останется на компьютере в .git_old_local. В старых версиях могут быть пароли, а их Верстак не проверяет.", theme::text_2());
                 }
-                if !pr.findings.is_empty() {
-                    ui.label(egui::RichText::new(format!("Похоже на пароли ({}):", pr.findings.len())).color(theme::ORANGE));
-                    for f in pr.findings.iter().take(12) {
-                        note(ui, &format!("{}:{}   {}", f.file, f.line, f.text), theme::ORANGE);
-                    }
-                    if pr.findings.len() > 12 {
-                        note(ui, &format!("…и ещё {}", pr.findings.len() - 12), theme::ORANGE);
-                    }
-                    note(ui, "Лучше вынести их в secrets.h (он в .gitignore). Если это не пароли — подтверди:", theme::TEXT_2);
-                    ui.checkbox(&mut p.confirm_secrets, "Проверил, это не секреты — загружать");
-                }
-                if pr.old_history {
-                    ui.checkbox(&mut p.restart_history, "Начать историю заново (старая останется на компьютере в .git_old_local — в ней могут быть пароли)");
-                }
-                ready = !blocked && (pr.findings.is_empty() || p.confirm_secrets) && pr.files > 0 && !p.name.trim().is_empty();
+                ready = !blocked && c.files > 0 && !p.name.trim().is_empty();
             }
         }
         ui.add_space(8.0);
-        let mut public = false;
+        let ready = ready && !busy;
+        let (mut public, mut go, mut cancel) = (false, false, false);
         if p.ask_public {
-            ui.label(egui::RichText::new("Публичный репозиторий увидят все в интернете: код можно будет читать, скачивать и копировать.").color(theme::ORANGE));
-            note(
-                ui,
-                "Потом его можно снова сделать приватным (Settings на github.com), но копии, которые кто-то успел скачать, останутся у них.",
-                theme::TEXT_2,
-            );
-            ui.horizontal(|ui| {
-                if ui.add_enabled(ready && self.job.is_none(), egui::Button::new(egui::RichText::new("Да, загрузить публично").strong().color(theme::ORANGE))).clicked() {
+            ui.label(egui::RichText::new("Публичный репозиторий увидят все в интернете: код можно будет читать, скачивать и копировать.").color(theme::orange()));
+            note(ui, "Потом его можно снова сделать приватным (Settings на github.com), но копии, которые кто-то успел скачать, останутся у них.", theme::text_2());
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled_ui(ready, |ui| theme::danger_button(ui, "Да, загрузить публично")).inner.clicked() {
                     go = true;
                     public = true;
                 }
-                if ui.button("Назад").clicked() {
+                if theme::ghost_button(ui, "Назад").clicked() {
                     p.ask_public = false;
                 }
             });
         } else {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(ready && self.job.is_none(), egui::Button::new(egui::RichText::new("Загрузить приватно").strong()))
-                    .on_hover_text("Видишь только ты")
-                    .clicked()
-                {
-                    go = true;
-                }
-                if ui
-                    .add_enabled(ready && self.job.is_none(), egui::Button::new("Загрузить публично…"))
-                    .on_hover_text("Увидят все — для программ, которые хочешь раздавать (как Верстак)")
-                    .clicked()
-                {
-                    p.ask_public = true;
-                }
-                if ui.button("Отмена").clicked() {
-                    cancel = true;
-                }
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(ready, |ui| {
+                    go = theme::primary_button(ui, "Загрузить приватно").on_hover_text("Видишь только ты").clicked();
+                    if theme::ghost_button(ui, "Загрузить публично…").on_hover_text("Увидят все — для того, чем хочешь поделиться").clicked() {
+                        p.ask_public = true;
+                    }
+                });
+                cancel = ui.add_enabled_ui(!busy, |ui| theme::ghost_button(ui, "Отмена")).inner.clicked();
             });
         }
         if let Some((label, _, _)) = &self.job {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("{label}… (большой проект — до пары минут)"));
-            });
+            waiting(ui, &format!("{label}… (большой проект — до пары минут)"));
         }
         if cancel {
             self.cancel_publish();
             return;
         }
         if go {
-            let (dir, name, desc) = (p.dir.clone(), p.name.trim().to_string(), p.description.clone());
-            let restart = p.restart_history && p.prep.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|x| x.old_history));
-            let rel = dir.strip_prefix(root).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.display().to_string());
-            let entry = RepoEntry { path: rel, name: name.clone(), description: desc.clone() };
+            let (dir, name, desc, seen) = (p.dir.clone(), p.name.trim().to_string(), p.description.clone(), p.check.seen());
+            let restart = p.restart_history && old_history;
+            let entry = RepoEntry { path: rel(root, &dir), name: name.clone(), description: desc.clone() };
             let add = Some((dir.clone(), entry));
             self.run_job(
                 "Загружаю на GitHub",
                 move || {
-                    if restart {
-                        git::restart_history(&dir)?;
-                    }
                     let acc = git::account()?;
-                    let url = git::publish(&dir, "Первая версия", || git::create_repo(&name, &desc, !public), Some(&acc))?;
-                    Ok(format!("Готово: {url} ({})", if public { "публичный" } else { "приватный" }))
+                    let old = if restart { Some(git::restart_history(&dir)?) } else { None };
+                    let done = git::publish(&dir, "Первая версия", || git::create_repo(&name, &desc, !public), Some(&acc), &seen);
+                    if let (Err(_), Some(old)) = (&done, old) {
+                        git::undo_restart(&dir, &old);
+                    }
+                    Ok(format!("Готово: {} ({})", done?, if public { "публичный" } else { "приватный" }))
                 },
                 add,
             );
@@ -528,108 +678,81 @@ impl GitHubUi {
 
     fn save_ui(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &mut self.save else { return };
-        if let Some(rx) = &s.check_rx {
-            if let Ok(r) = rx.try_recv() {
-                s.findings = Some(r);
-                s.check_rx = None;
-            }
+        let busy = self.job.is_some();
+        note(ui, &s.dir.display().to_string(), theme::text_2());
+        if let Checking::Done(Ok(Check { status: Status { remote: Some(url), .. }, .. })) = &s.check {
+            note(ui, &format!("Уйдёт в {}", git::repo_slug(url)), theme::text_2());
         }
-        let st = git::status(&s.dir);
-        ui.label(egui::RichText::new("Сохранить версию").heading());
-        note(ui, &s.dir.display().to_string(), theme::TEXT_2);
         ui.add_space(6.0);
-        if st.changes.is_empty() {
-            note(ui, if st.ahead > 0 { "Новых изменений нет, но есть неотправленные версии — отправлю их на GitHub" } else { "Изменений нет — всё уже сохранено" }, theme::TEXT_2);
-        } else {
-            ui.label(format!("Изменено файлов: {}", st.changes.len()));
-            egui::ScrollArea::vertical().id_salt("changes").max_height(140.0).show(ui, |ui| {
-                for (code, f) in st.changes.iter().take(200) {
-                    let (t, c) = match code.as_str() {
-                        "A" | "??" => ("новый", theme::GREEN),
-                        "D" => ("удалён", theme::RED),
-                        "R" => ("переименован", theme::TEXT_2),
-                        _ => ("изменён", theme::ORANGE),
-                    };
-                    ui.horizontal(|ui| {
-                        theme::pill(ui, t, c);
-                        note(ui, f, theme::TEXT);
+        let mut ready = false;
+        match s.check.poll() {
+            None => waiting(ui, "Смотрю, что изменилось, и ищу пароли…"),
+            Some(Err(e)) => note(ui, e, theme::red()),
+            Some(Ok(c)) => {
+                let st = &c.status;
+                let changed = !st.changes.is_empty();
+                if changed {
+                    ui.label(format!("Изменено файлов: {}", st.changes.len()));
+                    egui::ScrollArea::vertical().id_salt("changes").max_height(140.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (code, f) in st.changes.iter().take(200) {
+                            let (t, col) = match code.as_str() {
+                                "A" | "??" => ("новый", theme::green()),
+                                "D" => ("удалён", theme::red()),
+                                "R" => ("переименован", theme::text_2()),
+                                _ => ("изменён", theme::orange()),
+                            };
+                            ui.horizontal(|ui| {
+                                theme::pill(ui, t, col);
+                                ui.add(egui::Label::new(egui::RichText::new(f).small()).truncate());
+                            });
+                        }
                     });
+                    ui.add_space(6.0);
+                    ui.label("Что поменял?");
+                    let r = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut s.message).hint_text("Например: исправил расчёт цены за литр").desired_rows(2).desired_width(f32::INFINITY));
+                    if s.message.is_empty() && !r.has_focus() {
+                        r.request_focus();
+                    }
+                } else {
+                    note(ui, if st.ahead > 0 { "Новых изменений нет, но есть неотправленные версии — отправлю их на GitHub" } else { "Изменений нет — всё уже сохранено" }, theme::text_2());
                 }
-            });
+                let blocked = problems(ui, c, st.remote.is_some(), &mut s.confirm_secrets);
+                ready = !blocked && if changed { !s.message.trim().is_empty() } else { st.ahead > 0 };
+            }
         }
         ui.add_space(6.0);
-        ui.label("Что поменял?");
-        let r = ui.add(egui::TextEdit::multiline(&mut s.message).hint_text("Например: исправил расчёт цены за литр").desired_rows(2).desired_width(f32::INFINITY));
-        if s.message.is_empty() && !r.has_focus() {
-            r.request_focus();
-        }
-        let mut blocked = false;
-        match &s.findings {
-            None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    note(ui, "Ищу пароли в изменениях…", theme::TEXT_2);
-                });
-                blocked = true;
-            }
-            Some(Err(e)) => {
-                ui.label(egui::RichText::new(e).color(theme::RED));
-                blocked = true;
-            }
-            Some(Ok(f)) if !f.is_empty() => {
-                ui.label(egui::RichText::new(format!("Похоже на пароли ({}):", f.len())).color(theme::ORANGE));
-                for x in f.iter().take(10) {
-                    note(ui, &format!("{}:{}   {}", x.file, x.line, x.text), theme::ORANGE);
-                }
-                ui.checkbox(&mut s.confirm_secrets, "Проверил, это не секреты");
-                blocked = !s.confirm_secrets;
-            }
-            _ => {}
-        }
-        let need_msg = !st.changes.is_empty();
-        let ready = !blocked && (!need_msg || !s.message.trim().is_empty()) && (need_msg || st.ahead > 0);
-        let mut go = false;
-        let mut back = false;
-        ui.add_space(6.0);
+        let (mut go, mut back) = (false, false);
         ui.horizontal(|ui| {
-            if ui.add_enabled(ready && self.job.is_none(), egui::Button::new(egui::RichText::new("Сохранить и отправить").strong())).clicked() {
-                go = true;
-            }
-            if ui.button("Назад").clicked() {
-                back = true;
-            }
+            go = ui.add_enabled_ui(ready && !busy, |ui| theme::primary_button(ui, "Сохранить и отправить")).inner.clicked();
+            back = ui.add_enabled_ui(!busy, |ui| theme::ghost_button(ui, "Назад")).inner.clicked();
         });
         if let Some((label, _, _)) = &self.job {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("{label}…"));
-            });
+            waiting(ui, &format!("{label}…"));
         }
         if !s.history.is_empty() {
             ui.add_space(8.0);
             egui::CollapsingHeader::new("Последние версии").default_open(false).show(ui, |ui| {
                 for (id, date, msg) in &s.history {
-                    note(ui, &format!("{date}  ·  {msg}  ({id})"), theme::TEXT_2);
+                    note(ui, &format!("{date}  ·  {msg}  ({id})"), theme::text_2());
                 }
             });
         }
         if back {
-            git::unstage_all(&s.dir);
-            self.save = None;
+            self.cancel_save();
             return;
         }
         if go {
-            let (dir, msg) = (s.dir.clone(), s.message.trim().to_string());
+            let (dir, msg, seen) = (s.dir.clone(), s.message.trim().to_string(), s.check.seen());
             let msg = if msg.is_empty() { "Обновление".to_string() } else { msg };
             self.run_job(
                 "Сохраняю версию",
                 move || {
                     let acc = git::account().ok();
-                    git::save_version(&dir, &msg, acc.as_ref())
+                    git::save_version(&dir, &msg, acc.as_ref(), &seen)
                 },
                 None,
             );
         }
     }
 }
-

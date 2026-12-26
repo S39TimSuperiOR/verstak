@@ -1,0 +1,62 @@
+name = "Устройство"
+description = "Всё в одном месте: прошивка, плата, корпус, документы"
+work = ["boards"]
+example = "Метеостанция"
+ask = ["mcu"]
+
+dirs = [
+  "firmware",
+  "hardware",
+  "cad",
+  "docs",
+  "datasheets",
+  "photos",
+  "releases",
+]
+
+readme = '''
+# {{name}}
+
+| | |
+|---|---|
+| Клиент | {{client}} |
+| Контроллер | {{mcu}} |
+| Срок | {{deadline}} |
+| Создан | {{date}} |
+
+{{description}}
+
+## Что где лежит
+
+- `firmware/` — прошивка
+- `hardware/` — схема и плата
+- `cad/` — корпус
+- `docs/` — ТЗ, подключение, заметки
+- `datasheets/` — документация на компоненты
+- `photos/` — фото сборки
+- `releases/` — готовые прошивки и файлы для завода по версиям
+
+## Журнал
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+# Прошивка
+build/
+.pio/
+sdkconfig.old
+managed_components/
+secrets.h
+
+# KiCad
+*-backups/
+*.kicad_prl
+fp-info-cache
+*.lck
+_autosave-*
+
+# Windows
+Thumbs.db
+desktop.ini
+'''

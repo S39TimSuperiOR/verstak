@@ -505,12 +505,12 @@ impl PcbView {
         let b = self.board.bounds;
         let n: usize = self.rows.iter().map(|r| r.refs.len()).sum();
         format!(
-            "{:.1} × {:.1} мм · {} слоя · {} компонентов · {} позиций BOM",
+            "{:.1} × {:.1} мм · {} · {} · {} BOM",
             b.width(),
             b.height(),
-            self.board.layers,
-            n,
-            self.rows.len()
+            theme::plural(self.board.layers, "слой", "слоя", "слоёв"),
+            theme::plural(n, "компонент", "компонента", "компонентов"),
+            theme::plural(self.rows.len(), "позиция", "позиции", "позиций")
         )
     }
 
@@ -546,9 +546,10 @@ impl PcbView {
     }
 
     fn board_canvas(&mut self, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
-        let acc = theme::accent();
+        // плата тёмная в любой теме: акцент светлой темы на ней потерялся бы
+        let acc = if theme::cur().light { Color32::from_rgb(0x6F, 0xE3, 0xC8) } else { theme::accent() };
         let painter = ui.painter_at(rect);
-        painter.add(theme::gradient_rrect(rect, [12.0; 4], Color32::from_rgb(0x0E, 0x12, 0x16), Color32::from_rgb(0x0A, 0x0D, 0x10)));
+        painter.rect_filled(rect, theme::R_CARD, Color32::from_rgb(0x0C, 0x0F, 0x13));
         let b = self.board.bounds;
         // вписать плату
         let fit = ((rect.width() - 24.0) / b.width()).min((rect.height() - 24.0) / b.height()).max(0.01);
@@ -612,8 +613,8 @@ impl PcbView {
                 let is_sel = pass == 1;
                 let bb = Rect::from_two_pos(to(f.bbox.min), to(f.bbox.max));
                 if is_sel {
-                    painter.rect_filled(bb.expand(2.0), 3.0, theme::with_alpha(acc.a, 0.30));
-                    painter.rect_stroke(bb.expand(2.0), 3.0, Stroke::new(1.5, acc.a), egui::StrokeKind::Outside);
+                    painter.rect_filled(bb.expand(2.0), 3.0, theme::with_alpha(acc, 0.30));
+                    painter.rect_stroke(bb.expand(2.0), 3.0, Stroke::new(1.5, acc), egui::StrokeKind::Outside);
                 }
                 if let Some(m) = hover_pos {
                     if bb.contains(m) {
@@ -624,7 +625,7 @@ impl PcbView {
                     painter.line_segment([to(s[0]), to(s[1])], Stroke::new(0.8, Color32::from_rgba_unmultiplied(0xEE, 0xEE, 0xEE, 120)));
                 }
                 let pad_col = if is_sel {
-                    acc.a
+                    acc
                 } else if self.placed.contains(&f.reference) {
                     Color32::from_rgb(0x55, 0x66, 0x5E)
                 } else if f.side == Side::Front {
@@ -663,7 +664,7 @@ impl PcbView {
             egui::Align2::LEFT_BOTTOM,
             "тяни — двигать · колесо — масштаб · двойной клик — вписать",
             egui::FontId::proportional(11.0),
-            theme::TEXT_2,
+            Color32::from_rgb(0x8E, 0x9A, 0xA8), // плата тёмная в любой теме
         );
     }
 
@@ -689,17 +690,17 @@ impl PcbView {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
                 let hl = resp.hovered() || selected || hovered_row == Some(i);
                 if hl {
-                    ui.painter().add(theme::gradient_rrect(rect, [10.0; 4], theme::white(24), theme::white(10)));
+                    ui.painter().rect_filled(rect, theme::R_CTRL, theme::film(20));
                 }
                 if selected {
-                    ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.4, theme::accent().a), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(rect, theme::R_CTRL, Stroke::new(1.4, theme::accent()), egui::StrokeKind::Inside);
                 }
                 // галочка «запаяно»
                 let cb = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(14.0));
                 let cb_resp = ui.interact(cb.expand(4.0), ui.scope_id().with(("cb", i)), egui::Sense::click());
-                ui.painter().rect_stroke(cb, 4.0, Stroke::new(1.2, theme::white(120)), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(cb, 4.0, Stroke::new(1.2, theme::film(120)), egui::StrokeKind::Inside);
                 if done {
-                    ui.painter().rect_filled(cb, 4.0, theme::GREEN);
+                    ui.painter().rect_filled(cb, 4.0, theme::green());
                     ui.painter().add(Shape::line(
                         vec![cb.left_center() + Vec2::new(3.0, 0.0), cb.center_bottom() + Vec2::new(0.0, -3.5), cb.right_top() + Vec2::new(-3.0, 3.5)],
                         Stroke::new(1.8, Color32::BLACK),
@@ -708,12 +709,12 @@ impl PcbView {
                 if cb_resp.clicked() {
                     toggle = Some(i);
                 }
-                let tc = if done { theme::TEXT_2 } else { theme::TEXT };
+                let tc = if done { theme::text_2() } else { theme::text() };
                 let x = rect.left() + 34.0;
                 let painter = ui.painter_at(rect);
                 painter.text(Pos2::new(x, rect.top() + 9.0), egui::Align2::LEFT_CENTER, format!("{} × {}", r.refs.len(), r.value), egui::FontId::new(13.5, theme::semibold()), tc);
-                painter.text(Pos2::new(x, rect.bottom() - 9.0), egui::Align2::LEFT_CENTER, r.refs.join(", "), egui::FontId::proportional(11.0), theme::TEXT_2);
-                painter.text(Pos2::new(rect.right() - 8.0, rect.top() + 9.0), egui::Align2::RIGHT_CENTER, &r.footprint, egui::FontId::proportional(11.0), theme::TEXT_2);
+                painter.text(Pos2::new(x, rect.bottom() - 9.0), egui::Align2::LEFT_CENTER, r.refs.join(", "), egui::FontId::proportional(11.0), theme::text_2());
+                painter.text(Pos2::new(rect.right() - 8.0, rect.top() + 9.0), egui::Align2::RIGHT_CENTER, &r.footprint, egui::FontId::proportional(11.0), theme::text_2());
                 if resp.clicked() && !cb_resp.clicked() {
                     click = Some(i);
                 }

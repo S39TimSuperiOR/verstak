@@ -4,13 +4,14 @@
 //!   Verstak-backup_2026-12-16_1232/
 //!     КАК_ВОССТАНОВИТЬ.txt        — инструкция (без пароля)
 //!     verstak-backup.toml         — опись: дата, части, сколько файлов, завершена ли
-//!     Projects_01_Aquabox.zip     — по архиву на каждую папку верхнего уровня
-//!     Projects_01_Aquabox.part2.zip — если папка больше ~3.9 ГБ (лимит FAT32)
+//!     Projects_Робот.zip          — по архиву на каждую папку верхнего уровня
+//!     Projects_Робот.part2.zip      — если папка больше ~3.9 ГБ (лимит FAT32)
 //!     Settings.zip                — настройки Верстака
-//! Внутри архивов пути вида «Projects/01_Aquabox/...», «Desktop/...», «Verstak/...».
+//! Внутри архивов пути вида «Projects/Робот/...», «Desktop/...», «Verstak/...».
 //! Каждый файл зашифрован AES-256 (стандарт WinZip AE-2): открывается Верстаком, 7-Zip, WinRAR.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,12 +24,55 @@ const PART_LIMIT: u64 = 3_900_000_000;
 const FAT32_FILE_LIMIT: u64 = 4_294_967_295;
 pub const MIN_PASSWORD: usize = 8;
 
-/// Папки, которые пересоздаются сборкой — их можно не копировать
-pub const BUILD_DIRS: &[&str] = &[
-    "target", "build", ".pio", "node_modules", "managed_components", ".venv", "venv", "__pycache__", ".gradle", ".dart_tool", "cmake-build-debug", "cmake-build-release", ".vs", "obj", "Debug", "Release",
+/// Папки, которые создаёт только сборка: с таким именем своих файлов не держат
+const BUILD_DIRS: &[&str] = &[".pio", "node_modules", "managed_components", "__pycache__", ".gradle", ".dart_tool", "cmake-build-debug", "cmake-build-release", ".vs"];
+/// А «build» или «Release» может быть и обычной папкой с нужными файлами. Сборка это, только если рядом
+/// лежит файл проекта, который такую папку создаёт (имя целиком или «.расширение»)
+const BUILD_NEXT_TO: &[(&[&str], &[&str])] = &[
+    (&["target"], &["Cargo.toml", "pom.xml"]),
+    (
+        &["build"],
+        &["CMakeLists.txt", "platformio.ini", "sdkconfig", "Makefile", "build.gradle", "build.gradle.kts", "pubspec.yaml", "package.json", "setup.py", "pyproject.toml", ".ino"],
+    ),
+    (&["obj", "Debug", "Release"], &[".sln", ".vcxproj", ".csproj", ".cproject", ".uvproj", ".uvprojx", ".ewp"]),
 ];
+
+/// Папка `name` внутри `dir` пересоздаётся сборкой, копировать её незачем. `beside` — имена файлов рядом с ней
+fn is_build_dir(dir: &Path, name: &str, beside: &[String]) -> bool {
+    if BUILD_DIRS.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("venv") || name.eq_ignore_ascii_case(".venv") {
+        return dir.join(name).join("pyvenv.cfg").is_file();
+    }
+    BUILD_NEXT_TO.iter().filter(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name))).any(|(_, files)| {
+        beside.iter().any(|f| {
+            let f = f.to_lowercase();
+            files.iter().map(|m| m.to_lowercase()).any(|m| f == m || (m.starts_with('.') && f.ends_with(&m)))
+        })
+    })
+}
+
+/// Что не так с новым паролем. Только латиница: 7-Zip (запасной способ открыть копию) русские буквы в пароле не принимает
+pub fn password_problem(p: &str) -> Option<String> {
+    if p.chars().count() < MIN_PASSWORD {
+        Some(format!("Пароль — не короче {MIN_PASSWORD} символов"))
+    } else if !latin(p) {
+        Some("Только латинские буквы, цифры и знаки: пароль с русскими буквами не примет 7-Zip".into())
+    } else {
+        None
+    }
+}
+
+/// Пароль, который примет и 7-Zip
+pub fn latin(p: &str) -> bool {
+    p.chars().all(|c| (' '..='~').contains(&c))
+}
+
 /// Мусор, который не нужен в копии
 const JUNK_FILES: &[&str] = &["Thumbs.db", "desktop.ini", ".DS_Store"];
+/// Служебные файлы запущенного Верстака: первый занят им самим и не читается
+const OWN_FILES: &[&str] = &["instance.lock", "show.req"];
 /// Уже сжатые форматы — кладём без сжатия, так быстрее
 const STORED_EXT: &[&str] = &[
     "zip", "7z", "rar", "gz", "tgz", "xz", "bz2", "jpg", "jpeg", "png", "webp", "gif", "heic", "mp4", "mkv", "mov", "avi", "mp3", "aac", "ogg", "flac", "m4a", "docx", "xlsx", "pptx", "3mf", "apk", "iso", "exe", "msi", "dll", "pdf",
@@ -115,19 +159,29 @@ pub struct Source {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub src: PathBuf,
-    /// путь внутри архива, всегда через «/»
+    /// путь внутри архива, всегда через «/»; у пустой папки «/» и в конце
     pub name: String,
     pub size: u64,
     /// имя архива (без .zip и номера части)
     pub group: String,
 }
 
+impl Entry {
+    /// Пустая папка: без .git/refs, например, git не узнаёт свой репозиторий
+    fn is_dir(&self) -> bool {
+        self.name.ends_with('/')
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
     pub entries: Vec<Entry>,
+    pub files: usize,
     pub bytes: u64,
-    /// пропущено папок сборки (шт., байт не считаем — их не обходим)
-    pub skipped_build_dirs: usize,
+    /// что в копию не попадёт: папка не открылась, вместо папки ссылка
+    pub missed: Vec<String>,
+    /// пропущенные папки сборки (размер не считаем — их не обходим)
+    pub skipped: Vec<PathBuf>,
     /// файлы больше 4 ГБ (не влезут на FAT32)
     pub huge: Vec<(PathBuf, u64)>,
     pub per_source: Vec<(String, usize, u64)>,
@@ -142,28 +196,95 @@ fn group_name(src: &Source, rel_first: Option<&str>) -> String {
     }
 }
 
+/// Имена архивов. «ESP32 Cam» и «esp32_cam» дали бы на флешке один и тот же файл — второму добавляем номер
+#[derive(Default)]
+struct Groups {
+    names: HashMap<(String, Option<String>), String>,
+    used: HashSet<String>,
+}
+
+impl Groups {
+    fn name(&mut self, src: &Source, top: Option<&str>) -> String {
+        let top = top.filter(|_| src.split_top);
+        let used = &mut self.used;
+        self.names
+            .entry((src.key.clone(), top.map(str::to_string)))
+            .or_insert_with(|| {
+                let base = group_name(src, top);
+                let mut all = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}_{i}")));
+                all.find(|n| used.insert(n.to_lowercase())).unwrap_or(base)
+            })
+            .clone()
+    }
+}
+
+/// Ссылка, которую сделала сама Windows («Документы\Моя музыка»): за ней ничего своего нет
+fn system_link(e: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        e.metadata().is_ok_and(|m| m.file_attributes() & 0x4 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// Обойти источники и составить список файлов
 pub fn plan(sources: &[Source], skip_build: bool, cancel: &AtomicBool) -> Plan {
     let mut p = Plan::default();
+    let mut groups = Groups::default();
+    let mut links: Vec<PathBuf> = Vec::new();
     for src in sources {
-        let before = (p.entries.len(), p.bytes);
+        let before = (p.files, p.bytes);
+        // путь внутри архива и сам архив
+        let mut place = |path: &Path, dir: bool| -> Option<(String, String)> {
+            let parts: Vec<String> = path.strip_prefix(&src.path).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            let top = if parts.len() > 1 || dir { parts.first() } else { None };
+            Some((format!("{}/{}{}", src.key, parts.join("/"), if dir { "/" } else { "" }), groups.name(src, top.map(|s| s.as_str()))))
+        };
         let mut stack = vec![src.path.clone()];
         while let Some(dir) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return p;
             }
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
-                let Ok(ft) = e.file_type() else { continue };
-                // ссылки и точки соединения не трогаем — иначе можно уйти в цикл или скопировать чужое
-                if ft.is_symlink() {
+            let mut lost = |path: &Path, e: std::io::Error| p.missed.push(format!("{} — {e}", path.display()));
+            let rd = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    lost(&dir, e);
                     continue;
                 }
+            };
+            let mut list = Vec::new();
+            for e in rd {
+                match e.and_then(|e| Ok((e.file_type()?, e))) {
+                    Ok(x) => list.push(x),
+                    Err(err) => lost(&dir, err),
+                }
+            }
+            if list.is_empty() && dir != src.path {
+                if let Some((name, group)) = place(&dir, true) {
+                    p.entries.push(Entry { src: dir, name, size: 0, group });
+                }
+                continue;
+            }
+            let beside: Vec<String> = list.iter().filter(|(t, _)| t.is_file()).map(|(_, e)| e.file_name().to_string_lossy().to_string()).collect();
+            for (ft, e) in list {
                 let path = e.path();
+                // по ссылкам и точкам соединения не ходим — иначе можно уйти в цикл или скопировать чужое
+                if ft.is_symlink() {
+                    if !system_link(&e) {
+                        links.push(path);
+                    }
+                    continue;
+                }
                 let name = e.file_name().to_string_lossy().to_string();
                 if ft.is_dir() {
-                    if skip_build && BUILD_DIRS.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
-                        p.skipped_build_dirs += 1;
+                    if skip_build && is_build_dir(&dir, &name, &beside) {
+                        p.skipped.push(path);
                         continue;
                     }
                     if name == "$RECYCLE.BIN" || name == "System Volume Information" {
@@ -171,23 +292,33 @@ pub fn plan(sources: &[Source], skip_build: bool, cancel: &AtomicBool) -> Plan {
                     }
                     stack.push(path);
                 } else if ft.is_file() {
-                    if JUNK_FILES.iter().any(|j| j.eq_ignore_ascii_case(&name)) || name.starts_with("~$") || name.ends_with(".verstak-tmp") {
+                    let own = src.key == "Verstak" && OWN_FILES.contains(&name.as_str());
+                    if own || JUNK_FILES.iter().any(|j| j.eq_ignore_ascii_case(&name)) || name.starts_with("~$") || name.ends_with(".verstak-tmp") {
                         continue;
                     }
-                    let Ok(meta) = e.metadata() else { continue };
-                    let Ok(rel) = path.strip_prefix(&src.path) else { continue };
-                    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
-                    let first = if parts.len() > 1 { Some(parts[0].as_str()) } else { None };
-                    let size = meta.len();
+                    let size = match e.metadata() {
+                        Ok(m) => m.len(),
+                        Err(e) => {
+                            p.missed.push(format!("{} — {e}", path.display()));
+                            continue;
+                        }
+                    };
+                    let Some((name, group)) = place(&path, false) else { continue };
                     if size > FAT32_FILE_LIMIT {
                         p.huge.push((path.clone(), size));
                     }
-                    p.entries.push(Entry { name: format!("{}/{}", src.key, parts.join("/")), group: group_name(src, first), src: path, size });
+                    p.entries.push(Entry { src: path, name, size, group });
+                    p.files += 1;
                     p.bytes += size;
                 }
             }
         }
-        p.per_source.push((src.key.clone(), p.entries.len() - before.0, p.bytes - before.1));
+        p.per_source.push((src.key.clone(), p.files - before.0, p.bytes - before.1));
+    }
+    const SHOW: usize = 20;
+    p.missed.extend(links.iter().take(SHOW).map(|l| format!("{} — это ссылка на другое место, а не сами файлы", l.display())));
+    if links.len() > SHOW {
+        p.missed.push(format!("и ещё ссылок: {}", links.len() - SHOW));
     }
     // стабильный порядок: по архивам, внутри — по пути
     p.entries.sort_by(|a, b| a.group.cmp(&b.group).then(a.name.cmp(&b.name)));
@@ -254,7 +385,7 @@ const README: &str = "КАК ВОССТАНОВИТЬ ФАЙЛЫ ИЗ ЭТОЙ �
 кнопка «Флешка» → «Загрузить с флешки», выбрать эту копию, ввести пароль.\r\n\
 Существующие файлы не перезаписываются.\r\n\r\n\
 Способ 2 — без Верстака: установить 7-Zip (https://7-zip.org), открыть любой .zip из этой папки, «Извлечь», ввести пароль.\r\n\
-Внутри архивов пути вида Projects\\01_Aquabox\\... — распакуйте в C:\\Users\\<имя>\\ и папка Projects восстановится.\r\n\
+Внутри архивов пути вида Projects\\Робот\\... — распакуйте в C:\\Users\\<имя>\\ и папка Projects восстановится.\r\n\
 Встроенный в Windows распаковщик такие архивы (AES-256) не открывает — нужен 7-Zip или WinRAR.\r\n\r\n\
 Пароль нигде не хранится. Без пароля содержимое прочитать нельзя.\r\n\
 Имена файлов и папок в архивах видны без пароля, содержимое — зашифровано.\r\n";
@@ -309,13 +440,20 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
         man.check = "check.zip".into();
     }
     let save_man = |m: &Manifest| -> Result<(), String> {
-        std::fs::write(out.join(MANIFEST), toml::to_string_pretty(m).map_err(|e| e.to_string())?).map_err(|e| format!("Не удалось записать опись: {e}"))
+        let text = toml::to_string_pretty(m).map_err(|e| e.to_string())?;
+        let write = || {
+            let mut f = std::fs::File::create(out.join(MANIFEST))?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        write().map_err(|e| format!("Не удалось записать опись: {e}"))
     };
     save_man(&man)?;
     set(prog, |p| {
         p.phase = "Выгрузка".into();
         p.total_bytes = plan.bytes;
-        p.total_files = plan.entries.len();
+        p.total_files = plan.files;
+        p.failed = plan.missed.clone();
     });
 
     let mut i = 0;
@@ -343,6 +481,12 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
                     return Err("Отменено. Неполная копия осталась на флешке — её можно удалить".into());
                 }
                 set(prog, |p| p.current = e.name.clone());
+                if e.is_dir() {
+                    z.add_directory(e.name.as_str(), zip::write::SimpleFileOptions::default()).map_err(|err| format!("Запись в архив: {err}"))?;
+                    written += 1;
+                    i += 1;
+                    continue;
+                }
                 match std::fs::File::open(&e.src) {
                     Ok(mut src) => {
                         let mut o = zip::write::SimpleFileOptions::default().large_file(e.size >= 0xFFFF_FFFF).with_aes_encryption(zip::AesMode::Aes256, password);
@@ -356,12 +500,13 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
                         }
                         z.start_file(e.name.as_str(), o).map_err(|err| format!("Запись в архив: {err}"))?;
                         let mut copied = 0u64;
+                        let mut broken = None;
                         loop {
                             let n = match src.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => n,
                                 Err(err) => {
-                                    set(prog, |p| p.failed.push(format!("{} — {err}", e.src.display())));
+                                    broken = Some(err);
                                     break;
                                 }
                             };
@@ -369,10 +514,16 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
                             copied += n as u64;
                             set(prog, |p| p.done_bytes += n as u64);
                         }
-                        part_bytes += copied;
-                        written += 1;
-                        man.files += 1;
-                        man.bytes += copied;
+                        if let Some(err) = broken {
+                            // прочитался не весь: обрезанный файл в копии хуже, чем никакого
+                            z.abort_file().map_err(|err| format!("Запись в архив: {err}"))?;
+                            set(prog, |p| p.failed.push(format!("{} — {err}", e.src.display())));
+                        } else {
+                            part_bytes += copied;
+                            written += 1;
+                            man.files += 1;
+                            man.bytes += copied;
+                        }
                     }
                     Err(err) => {
                         // файл занят или нет доступа — пропускаем и сообщим в конце
@@ -385,7 +536,9 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
                 set(prog, |p| p.done_files += 1);
                 i += 1;
             }
-            z.finish().map_err(|err| disk_error(&std::io::Error::other(err.to_string())))?;
+            let f = z.finish().map_err(|err| disk_error(&std::io::Error::other(err.to_string())))?;
+            // дождаться, пока данные окажутся на самой флешке, а не в памяти компьютера
+            f.into_inner().map_err(|e| e.into_error()).and_then(|f| f.sync_all()).map_err(|e| disk_error(&e))?;
             man.parts.push(name);
             save_man(&man)?;
             part += 1;
@@ -401,16 +554,15 @@ fn backup_inner(plan: &Plan, sources: &[Source], dest_drive: &Path, password: &s
             p.total_files = man.files;
         });
         for part in &man.parts {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Проверка отменена. Копия записана полностью, но не проверена".into());
-            }
             verify_part(&out.join(part), password, prog, cancel)?;
         }
     }
     man.complete = true;
     save_man(&man)?;
     set(prog, |p| {
-        p.summary = format!("{} файлов, {} в {} архивах", man.files, human(man.bytes), man.parts.len());
+        use crate::theme::plural;
+        let (files, parts) = (plural(man.files, "файл", "файла", "файлов"), plural(man.parts.len(), "архиве", "архивах", "архивах"));
+        p.summary = format!("{files}, {} в {parts}", human(man.bytes));
     });
     Ok(out)
 }
@@ -424,15 +576,29 @@ fn disk_error(e: &std::io::Error) -> String {
     }
 }
 
+/// Только что записанный файл Windows отдала бы из памяти, и проверка не увидела бы плохую флешку.
+/// Файл, открытый без кэша, из памяти убирается — дальше он читается с самого носителя
+fn forget_cache(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        let _ = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path);
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 /// Прочитать архив целиком: расшифровка + проверка CRC каждого файла
 fn verify_part(path: &Path, password: &str, prog: &Shared, cancel: &AtomicBool) -> Result<(), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    forget_cache(path);
     let f = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
     let mut z = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("{name} повреждён: {e}"))?;
     let mut buf = vec![0u8; 1 << 20];
     for k in 0..z.len() {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Err("Проверка отменена. Копия записана полностью, но не проверена".into());
         }
         let mut e = z.by_index_decrypt(k, password.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
         set(prog, |p| p.current = e.name().unwrap_or_default().to_string());
@@ -551,22 +717,36 @@ fn restore_inner(found: &Found, password: &str, targets: &[(String, PathBuf)], p
     });
     let (mut restored, mut same, mut renamed) = (0usize, 0usize, 0usize);
     let mut settings = false;
+    // повреждённая часть или один файл — не повод бросать остальные
+    let failed = |why: String| set(prog, |p| p.failed.push(why));
     let mut buf = vec![0u8; 1 << 20];
     for part in &found.man.parts {
         let path = found.dir.join(part);
-        let f = std::fs::File::open(&path).map_err(|e| format!("{part}: {e}"))?;
-        let mut z = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("{part} повреждён: {e}"))?;
+        let opened = std::fs::File::open(&path).map_err(|e| e.to_string());
+        let mut z = match opened.and_then(|f| zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("архив повреждён: {e}"))) {
+            Ok(z) => z,
+            Err(e) => {
+                failed(format!("{part} — весь архив: {e}"));
+                continue;
+            }
+        };
         for k in 0..z.len() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(format!("Отменено. Уже загружено файлов: {restored}"));
             }
-            let mut e = z.by_index_decrypt(k, password.as_bytes()).map_err(|e| format!("{part}: {e}"))?;
+            let mut e = match z.by_index_decrypt(k, password.as_bytes()) {
+                Ok(e) => e,
+                Err(e) => {
+                    failed(format!("{part}, файл {} — {e}", k + 1));
+                    continue;
+                }
+            };
             let name = e.name().unwrap_or_default().to_string();
             let size = e.size();
             set(prog, |p| p.current = name.clone());
             // защита от путей вида ../../Windows
             let Some(rel) = e.enclosed_name() else {
-                set(prog, |p| p.failed.push(format!("{name} — недопустимый путь, пропущен")));
+                failed(format!("{name} — недопустимый путь, пропущен"));
                 continue;
             };
             let mut comps = rel.components();
@@ -595,7 +775,10 @@ fn restore_inner(found: &Found, password: &str, targets: &[(String, PathBuf)], p
             if target != dst {
                 if key == "Verstak" {
                     // настройки Верстака возвращаем на место, а текущие — в резервные копии
-                    crate::safe::backup(&dst)?;
+                    if let Err(e) = crate::safe::backup(&dst) {
+                        failed(format!("{} — {e}", dst.display()));
+                        continue;
+                    }
                     target = dst.clone();
                     settings = true;
                 } else {
@@ -604,8 +787,9 @@ fn restore_inner(found: &Found, password: &str, targets: &[(String, PathBuf)], p
             } else if key == "Verstak" {
                 settings = true;
             }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|err| format!("Не удалось создать папку {}: {err}", parent.display()))?;
+            if let Some(Err(err)) = target.parent().map(std::fs::create_dir_all) {
+                failed(format!("{} — не создать папку: {err}", target.display()));
+                continue;
             }
             let tmp = target.with_file_name(format!(".{}.verstak-tmp", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
             let res = (|| -> Result<(), String> {
@@ -626,7 +810,7 @@ fn restore_inner(found: &Found, password: &str, targets: &[(String, PathBuf)], p
             })();
             if let Err(err) = res {
                 let _ = std::fs::remove_file(&tmp); // наш временный файл
-                set(prog, |p| p.failed.push(format!("{} — {err}", target.display())));
+                failed(format!("{} — {err}", target.display()));
             } else {
                 restored += 1;
             }
@@ -671,10 +855,11 @@ mod tests {
     fn backup_and_restore_roundtrip() {
         let root = tmp("rt");
         let proj = root.join("Projects");
-        std::fs::create_dir_all(proj.join("01_Aquabox/firmware/target/debug")).unwrap();
+        std::fs::create_dir_all(proj.join("01_Robot/firmware/target/debug")).unwrap();
         std::fs::create_dir_all(proj.join("02_Ещё/docs")).unwrap();
-        std::fs::write(proj.join("01_Aquabox/firmware/main.c"), "int main(){}\n".repeat(200)).unwrap();
-        std::fs::write(proj.join("01_Aquabox/firmware/target/debug/big.bin"), vec![1u8; 5000]).unwrap();
+        std::fs::write(proj.join("01_Robot/firmware/main.c"), "int main(){}\n".repeat(200)).unwrap();
+        std::fs::write(proj.join("01_Robot/firmware/Cargo.toml"), "[package]").unwrap();
+        std::fs::write(proj.join("01_Robot/firmware/target/debug/big.bin"), vec![1u8; 5000]).unwrap();
         std::fs::write(proj.join("02_Ещё/docs/Паспорт.pdf"), b"%PDF-1.4 test").unwrap();
         std::fs::write(proj.join("loose.txt"), b"loose").unwrap();
         std::fs::write(proj.join("Thumbs.db"), b"junk").unwrap();
@@ -683,10 +868,10 @@ mod tests {
         let sources = vec![Source { key: "Projects".into(), path: proj.clone(), split_top: true }];
         let cancel = Arc::new(AtomicBool::new(false));
         let pl = plan(&sources, true, &cancel);
-        assert_eq!(pl.entries.len(), 3, "{:?}", pl.entries);
-        assert_eq!(pl.skipped_build_dirs, 1);
+        assert_eq!(pl.entries.len(), 4, "{:?}", pl.entries);
+        assert_eq!(pl.skipped, vec![proj.join("01_Robot").join("firmware").join("target")]);
         let groups: std::collections::BTreeSet<_> = pl.entries.iter().map(|e| e.group.clone()).collect();
-        assert_eq!(groups.into_iter().collect::<Vec<_>>(), vec!["Projects_01_Aquabox", "Projects_02_Ещё", "Projects__files"]);
+        assert_eq!(groups.into_iter().collect::<Vec<_>>(), vec!["Projects_01_Robot", "Projects_02_Ещё", "Projects__files"]);
 
         let prog: Shared = Default::default();
         run_backup(pl, sources, usb.clone(), "очень-секретно-1".into(), true, prog.clone(), cancel.clone());
@@ -697,7 +882,7 @@ mod tests {
         assert!(out.join("КАК_ВОССТАНОВИТЬ.txt").exists());
 
         // содержимое зашифровано: без пароля не читается
-        let mut z = zip::ZipArchive::new(std::fs::File::open(out.join("Projects_01_Aquabox.zip")).unwrap()).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(out.join("Projects_01_Robot.zip")).unwrap()).unwrap();
         assert!(z.by_index(0).is_err());
         drop(z);
 
@@ -705,7 +890,7 @@ mod tests {
         let found = find_backups(&drv);
         assert_eq!(found.len(), 1);
         assert!(found[0].man.complete);
-        assert_eq!(found[0].man.files, 3);
+        assert_eq!(found[0].man.files, 4);
         assert_eq!(check_password(&found[0], "неверный").unwrap_err(), "Неверный пароль");
         check_password(&found[0], "очень-секретно-1").unwrap();
 
@@ -721,15 +906,112 @@ mod tests {
         run_restore(found[0].clone(), "очень-секретно-1".into(), vec![("Projects".into(), new_root.clone())], prog.clone(), cancel);
         let g = wait(&prog);
         assert!(g.error.is_none(), "{:?}", g.error);
-        assert_eq!(std::fs::read_to_string(new_root.join("01_Aquabox/firmware/main.c")).unwrap(), "int main(){}\n".repeat(200));
+        assert_eq!(std::fs::read_to_string(new_root.join("01_Robot/firmware/main.c")).unwrap(), "int main(){}\n".repeat(200));
         assert_eq!(std::fs::read(new_root.join("02_Ещё/docs/Паспорт.pdf")).unwrap(), b"another version", "не перезаписан");
         assert_eq!(std::fs::read(new_root.join("02_Ещё/docs/Паспорт (из копии).pdf")).unwrap(), b"%PDF-1.4 test");
-        assert!(g.summary.contains("Загружено файлов: 2"), "{}", g.summary);
+        assert!(g.summary.contains("Загружено файлов: 3"), "{}", g.summary);
         assert!(g.summary.contains("уже были такие же: 1"), "{}", g.summary);
         if let Ok(keep) = std::env::var("VERSTAK_KEEP_BACKUP") {
             let _ = std::fs::remove_dir_all(&keep);
             std::fs::rename(&out, &keep).unwrap();
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Одна испорченная часть не мешает вернуть остальные
+    #[test]
+    fn damaged_part_does_not_stop_restore() {
+        let root = tmp("dmg");
+        for n in ["01_A", "02_B", "03_C"] {
+            std::fs::create_dir_all(root.join("Projects").join(n)).unwrap();
+            std::fs::write(root.join("Projects").join(n).join("model.txt"), n.repeat(50)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("usb")).unwrap();
+        let sources = vec![Source { key: "Projects".into(), path: root.join("Projects"), split_top: true }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prog: Shared = Default::default();
+        run_backup(plan(&sources, true, &cancel), sources, root.join("usb"), "parol-dlya-testa".into(), true, prog.clone(), cancel.clone());
+        let out = wait(&prog).result.unwrap();
+        std::fs::write(out.join("Projects_02_B.zip"), b"broken").unwrap();
+
+        let drv = vec![Drive { mount: root.join("usb"), label: String::new(), fs: "exFAT".into(), free: 1, total: 1, removable: true }];
+        let prog: Shared = Default::default();
+        run_restore(find_backups(&drv)[0].clone(), "parol-dlya-testa".into(), vec![("Projects".into(), root.join("back"))], prog.clone(), cancel);
+        let g = wait(&prog);
+        assert!(g.error.is_none(), "{:?}", g.error);
+        assert_eq!(g.failed.len(), 1, "{:?}", g.failed);
+        assert!(g.failed[0].starts_with("Projects_02_B.zip"), "{:?}", g.failed);
+        for n in ["01_A", "03_C"] {
+            assert_eq!(std::fs::read_to_string(root.join("back").join(n).join("model.txt")).unwrap(), n.repeat(50));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// «Release» с готовыми файлами — не сборка, пока рядом нет проекта, который её создаёт
+    #[test]
+    fn ordinary_folders_are_not_build_output() {
+        let is = |name: &str, beside: &[&str]| is_build_dir(Path::new("x"), name, &beside.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for (name, beside) in [("target", "Cargo.toml"), ("build", "CMakeLists.txt"), ("build", "Мигалка.ino"), ("Debug", ".cproject"), ("Release", "Плата.uvprojx"), ("node_modules", "x")] {
+            assert!(is(name, &[beside]), "{name} рядом с {beside}");
+        }
+        for (name, beside) in [("Release", "readme.md"), ("build", "корпус.m3d"), ("target", "x.pdf"), ("obj", "деталь.obj"), ("Debug", "main.c"), ("releases", "a.sln")] {
+            assert!(!is(name, &[beside]), "{name} рядом с {beside}");
+        }
+    }
+
+    #[test]
+    fn new_passwords_work_in_7zip() {
+        assert!(password_problem("Parol-2026!").is_none());
+        assert!(password_problem("short").is_some());
+        assert!(password_problem("очень-секретно").is_some());
+    }
+
+    /// То, что раньше терялось молча: пустые папки, ссылки, проекты с похожими именами
+    #[test]
+    fn nothing_is_left_out_silently() {
+        let root = tmp("full");
+        let proj = root.join("Projects");
+        for (dir, text) in [("ESP32 Cam", "one"), ("esp32_cam", "two")] {
+            std::fs::create_dir_all(proj.join(dir).join(".git/refs")).unwrap();
+            std::fs::write(proj.join(dir).join("main.c"), text).unwrap();
+        }
+        let own = root.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        for n in ["config.toml", "instance.lock", "show.req"] {
+            std::fs::write(own.join(n), "x").unwrap();
+        }
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(proj.join("link")).arg(&own).output().unwrap().status.success());
+        std::fs::create_dir_all(root.join("usb")).unwrap();
+        let sources = vec![
+            Source { key: "Projects".into(), path: proj.clone(), split_top: true },
+            Source { key: "Verstak".into(), path: own.clone(), split_top: false },
+            Source { key: "Documents".into(), path: root.join("нет такой"), split_top: false },
+        ];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pl = plan(&sources, true, &cancel);
+        assert_eq!(pl.files, 3, "две main.c и config.toml: {:?}", pl.entries);
+        assert_eq!(pl.missed.len(), if cfg!(windows) { 2 } else { 1 }, "папка, которой нет, и ссылка: {:?}", pl.missed);
+        let prog: Shared = Default::default();
+        run_backup(pl, sources, root.join("usb"), "parol-dlya-testa".into(), true, prog.clone(), cancel.clone());
+        let g = wait(&prog);
+        assert!(g.error.is_none(), "{:?}", g.error);
+        assert_eq!(g.failed.len(), if cfg!(windows) { 2 } else { 1 });
+        let drv = vec![Drive { mount: root.join("usb"), label: String::new(), fs: "exFAT".into(), free: 1, total: 1, removable: true }];
+        let found = find_backups(&drv);
+        assert_eq!((found[0].man.parts.len(), found[0].man.files), (3, 3), "у похожих имён — разные архивы: {:?}", found[0].man.parts);
+        let prog: Shared = Default::default();
+        run_restore(found[0].clone(), "parol-dlya-testa".into(), vec![("Projects".into(), root.join("back"))], prog.clone(), cancel.clone());
+        assert!(wait(&prog).failed.is_empty());
+        for (dir, text) in [("ESP32 Cam", "one"), ("esp32_cam", "two")] {
+            assert_eq!(std::fs::read_to_string(root.join("back").join(dir).join("main.c")).unwrap(), text);
+            assert!(root.join("back").join(dir).join(".git/refs").is_dir(), "пустая папка вернулась");
+        }
+        // отмена проверки — не «всё проверено»
+        cancel.store(true, Ordering::Relaxed);
+        assert!(verify_part(&found[0].dir.join(&found[0].man.parts[0]), "parol-dlya-testa", &Default::default(), &cancel).is_err());
+        #[cfg(windows)]
+        std::fs::remove_dir(proj.join("link")).unwrap(); // сама ссылка, не то, на что она указывает
         std::fs::remove_dir_all(&root).unwrap();
     }
 

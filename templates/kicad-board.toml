@@ -1,5 +1,8 @@
 name = "Плата KiCad"
-description = "Только железо: KiCad, BOM, Gerber для заказа, даташиты"
+description = "Схема и плата, список компонентов, файлы для завода"
+work = ["boards"]
+example = "Блок питания 5 В"
+ask = ["mcu"]
 
 dirs = [
   "hardware",
@@ -16,7 +19,7 @@ readme = '''
 | | |
 |---|---|
 | Клиент | {{client}} |
-| Основной компонент | {{mcu}} |
+| Контроллер | {{mcu}} |
 | Срок | {{deadline}} |
 | Создан | {{date}} |
 

@@ -4,13 +4,16 @@
 mod actions;
 mod backup;
 mod app;
+mod code;
 mod config;
 mod convert;
 mod docx;
 mod editors;
+mod fresh;
 mod git;
 mod github_ui;
 mod help;
+mod kompas;
 mod lock;
 mod platform;
 mod index;
@@ -22,11 +25,16 @@ mod preview;
 mod project;
 mod recent;
 mod safe;
+mod search;
 mod shelf;
+mod slicer;
 mod templates;
 mod theme;
+mod thumbs;
 mod update;
 mod usb_ui;
+mod watch;
+mod work;
 mod xlsx;
 
 /// Файл-флаг: второй запуск просит уже работающий Верстак показать панель
@@ -139,6 +147,9 @@ fn main() -> eframe::Result<()> {
         viewport
             .with_decorations(false)
             .with_always_on_top()
+            // язычок появляется молча: после входа в Windows человек уже может печатать в другом окне.
+            // Клавиатуру панель просит сама, когда её открывают
+            .with_active(false)
             .with_taskbar(false)
             // без рамки изменения размера: иначе Windows не даёт окну стать уже ~130 px,
             // и рядом с язычком торчит кусок пустого окна
@@ -150,9 +161,17 @@ fn main() -> eframe::Result<()> {
     };
     // depth_buffer — для 3D-просмотра моделей
     let options = eframe::NativeOptions { viewport, depth_buffer: 24, ..Default::default() };
-    eframe::run_native(
+    let run = eframe::run_native(
         "Verstak",
         options,
         Box::new(|cc| Ok(Box::new(app::VerstakApp::new(cc)))),
-    )
+    );
+    if let Err(e) = &run {
+        // консоли у программы нет: без окна человек увидел бы только «ничего не происходит»
+        platform::alert(&format!(
+            "Верстак не смог открыть своё окно.\n\nОбычно помогает драйвер видеокарты с сайта её производителя: нужна поддержка OpenGL 2.0 или новее. \
+             В виртуальной машине включи 3D-ускорение.\n\nПодробности: {e}"
+        ));
+    }
+    run
 }

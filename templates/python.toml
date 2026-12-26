@@ -1,0 +1,70 @@
+name = "Python"
+description = "Скрипт, бот или сервис: main.py, зависимости и своё окружение"
+work = ["code"]
+example = "Бот для напоминаний"
+
+readme = '''
+# {{name}}
+
+{{description}}
+
+## Первый запуск
+
+```
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
+```
+
+Пароли и токены держи в файле `.env`: он в .gitignore и на GitHub не попадёт.
+
+## Журнал
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+venv/
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+
+# Пароли и ключи
+.env
+.env.*
+!.env.example
+secrets.json
+secrets.yaml
+credentials.json
+*.pem
+*.key
+
+# Редакторы и система
+.vs/
+.idea/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+'''
+
+[[files]]
+path = "main.py"
+content = '''
+def main():
+    print("Работает")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+[[files]]
+path = "requirements.txt"
+content = '''
+# библиотеки, по одной на строку
+'''

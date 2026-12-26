@@ -110,6 +110,8 @@ fn download(url: &str, version: &str) -> Result<PathBuf, String> {
 pub struct Updater {
     rx: Option<Receiver<Result<Option<Release>, String>>>,
     dl_rx: Option<Receiver<Result<PathBuf, String>>>,
+    /// скачанный и проверенный установщик
+    setup: Option<PathBuf>,
     last: Option<Instant>,
     manual: bool,
     pub available: Option<Release>,
@@ -141,6 +143,21 @@ impl Updater {
 
     pub fn downloading(&self) -> bool {
         self.dl_rx.is_some()
+    }
+
+    /// Скачано, осталось поставить
+    pub fn ready(&self) -> bool {
+        self.setup.is_some()
+    }
+
+    /// Поставить скачанное. Установщик сразу, без вопросов закрывает Верстак и запускает новый,
+    /// поэтому звать, только когда нет несохранённых правок и начатой работы
+    pub fn run(&mut self) -> Option<(String, bool)> {
+        let exe = self.setup.take()?;
+        Some(match Command::new(&exe).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).spawn() {
+            Ok(_) => ("Ставлю обновление — Верстак перезапустится".into(), false),
+            Err(e) => (format!("Не удалось запустить установщик: {e}"), true),
+        })
     }
 
     /// Каждый кадр: автопроверка и результаты. Возвращает сообщение для всплывашки.
@@ -181,15 +198,7 @@ impl Updater {
             if let Ok(r) = rx.try_recv() {
                 self.dl_rx = None;
                 match r {
-                    Ok(exe) => {
-                        // тихая установка поверх: установщик сам закроет Верстак и запустит новый
-                        let mut cmd = Command::new(&exe);
-                        cmd.args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
-                        match cmd.spawn() {
-                            Ok(_) => msg = Some(("Ставлю обновление — Верстак перезапустится".into(), false)),
-                            Err(e) => msg = Some((format!("Не удалось запустить установщик: {e}"), true)),
-                        }
-                    }
+                    Ok(exe) => self.setup = Some(exe),
                     Err(e) => msg = Some((e, true)),
                 }
             }
@@ -197,8 +206,8 @@ impl Updater {
         msg
     }
 
-    /// Нажали «Обновить»: скачать и поставить (или открыть страницу, если установщика в релизе нет)
-    pub fn install(&mut self) -> Option<(String, bool)> {
+    /// Нажали «Обновить»: скачать (или открыть страницу, если установщика в релизе нет)
+    pub fn download(&mut self) -> Option<(String, bool)> {
         let rel = self.available.clone()?;
         let Some(url) = rel.setup_url.clone() else {
             let _ = crate::actions::open_path(std::path::Path::new(&rel.page));
