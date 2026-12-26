@@ -43,7 +43,7 @@ impl VerstakApp {
                     let r = if copy { theme::ghost_button(ui, label) } else { theme::primary_button(ui, label) };
                     egui::Popup::menu(&r).show(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(egui::RichText::new("PDF → datasheets, фото → photos, модели → cad…").small().color(theme::text_2()));
+                        ui.label(egui::RichText::new("Файлы сами лягут в подходящие папки: фото — в «Фото»…").small().color(theme::text_2()));
                         egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
                             // свежие проекты — первыми: чаще всего нужен один из них
                             for p in this.projects.iter().filter(|p| !p.rel.is_empty()) {

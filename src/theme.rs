@@ -78,6 +78,9 @@ pub mod ic {
     pub const TEXT: &str = "\u{E8D2}";
     pub const CARDS: &str = "\u{ECA5}";
     pub const LIST: &str = "\u{E8FD}";
+    pub const CASE: &str = "\u{E821}";
+    pub const VIDEO: &str = "\u{E714}";
+    pub const MUSIC: &str = "\u{E8D6}";
 }
 
 // ------------------------------------------------------------------ тема
@@ -187,12 +190,15 @@ pub fn kind_icon(kind: &str) -> &'static str {
         "Макет" => ic::PALETTE,
         "DWG" => ic::DRAWING,
         "KiCad" | "Плата" | "Sprint Layout" | "Gerber" | "Proteus" => ic::CHIP,
+        k if crate::code::is(k) => ic::CODE,
         "Docs" => ic::DOC,
         "Фото" => ic::PHOTO,
+        "Видео" | "Монтаж" => ic::VIDEO,
+        "Звук" | "Музыка" => ic::MUSIC,
         "Прошивка" => ic::FLASH,
         "Архив" => ic::ZIP,
         "Папка" => ic::FOLDER,
-        "ESP-IDF" | "PlatformIO" | "Arduino" | "STM32Cube" | "Make" | "Rust" | "Flutter" | "Код" | "git" => ic::CODE,
+        "git" => ic::CODE,
         "Ссылка" => ic::LINK,
         "Текст" | "Строка" => ic::TEXT,
         _ => ic::PAGE,
@@ -642,6 +648,39 @@ pub fn chip_icon(ui: &mut Ui, icon: &str, text: &str, selected: bool) -> Respons
     button(ui, icon, text, Look::Chip(selected))
 }
 
+/// Плитка выбора: значок, название, пояснение и галочка. Выбрать можно несколько
+pub fn choice(ui: &mut Ui, icon: &str, name: &str, about: &str, on: bool, width: f32) -> Response {
+    let t = cur();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, name));
+    if ui.is_rect_visible(rect) {
+        let (ctx, painter) = (ui.ctx(), ui.painter());
+        let h = ease(ctx, resp.id.with("h"), resp.hovered(), t.btn_secs, OUT);
+        let k = ease(ctx, resp.id.with("on"), on, 0.16, OUT);
+        let r = CornerRadius::same(R_CTRL as u8);
+        plate(ui, rect, R_CTRL, &blend(&t.btn, &t.btn_hi, h));
+        painter.rect_filled(rect, r, with_alpha(t.accent, 0.12 * k));
+        let edge = if resp.has_focus() { 1.0 } else { 0.8 * k };
+        painter.rect_stroke(rect, r, Stroke::new(1.5, with_alpha(t.accent, edge)), StrokeKind::Inside);
+        painter.text(egui::pos2(rect.left() + 21.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, icon_font(17.0), lerp(t.text_2, t.accent, k));
+        // галочка: пустой квадрат показывает, что выбрать можно не одно
+        let tick = Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
+        painter.rect_filled(tick, CornerRadius::same(5), with_alpha(t.accent, k));
+        painter.rect_stroke(tick, CornerRadius::same(5), Stroke::new(1.0, with_alpha(t.text_2, 0.5 * (1.0 - k))), StrokeKind::Inside);
+        if k > 0.0 {
+            painter.text(tick.center(), egui::Align2::CENTER_CENTER, ic::CHECK, icon_font(10.0), with_alpha(readable(t.pane, t.accent), k));
+        }
+        let left = rect.left() + 40.0;
+        let room = tick.left() - 8.0 - left;
+        let name = truncated(painter, name, semi(13.0), t.text, room);
+        let about = truncated(painter, about, FontId::proportional(11.5), t.text_2, room);
+        let top = rect.center().y - (name.size().y + about.size().y) / 2.0;
+        painter.galley(egui::pos2(left, top + name.size().y), about, t.text_2);
+        painter.galley(egui::pos2(left, top), name, t.text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Звёздочка закрепления: включили — подпрыгнула и налилась цветом. `id` — чья она: после закрепления строка переезжает
 pub fn star(ui: &mut Ui, id: egui::Id, on: bool) -> Response {
     let t = cur();
@@ -940,6 +979,8 @@ pub struct Row<'a> {
     pub strong: bool,
     /// вторая строчка
     pub sub: &'a str,
+    /// куски второй строчки, совпавшие с поиском
+    pub sub_marks: Vec<std::ops::Range<usize>>,
     /// в ней путь: длинный сокращается в середине, проект и последняя папка видны
     pub path: bool,
     /// метки после названия; true — предупреждение
@@ -1011,7 +1052,7 @@ pub fn row(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &Row) -> 
     let badge_w: f32 = d.badges.iter().map(|b| painter.layout_no_wrap(b.0.clone(), FontId::proportional(11.0), t.text).size().x + 16.0).sum();
     let badge_w = if badge_w > (right - x) * 0.5 { 0.0 } else { badge_w };
     let font = if d.strong { semi(14.0) } else { FontId::proportional(13.0) };
-    let title = marked(painter, d.title, &d.marks, font, right - x - badge_w);
+    let title = marked(painter, d.title, &d.marks, font, t.text, right - x - badge_w);
     let y = if d.sub.is_empty() { rect.center().y } else { rect.center().y - 9.0 };
     let tw = title.size().x;
     painter.galley(egui::pos2(x, y - title.size().y / 2.0), title, t.text);
@@ -1025,8 +1066,11 @@ pub fn row(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &Row) -> 
     if !d.sub.is_empty() {
         let font = FontId::proportional(12.0);
         let fits = |s: &str| painter.layout_no_wrap(s.into(), font.clone(), t.text_2).size().x <= right - x;
-        let sub = if d.path { short_path(d.sub, true, "", fits) } else { d.sub.to_string() };
-        let g = truncated(painter, &sub, font, t.text_2, right - x);
+        let g = if d.path {
+            truncated(painter, &short_path(d.sub, true, "", fits), font.clone(), t.text_2, right - x)
+        } else {
+            marked(painter, d.sub, &d.sub_marks, font.clone(), t.text_2, right - x)
+        };
         painter.galley(egui::pos2(x, rect.center().y + 9.0 - g.size().y / 2.0), g, t.text_2);
     }
     let spot = (buttons > 0.0).then(|| Spot {
@@ -1074,13 +1118,13 @@ pub fn truncated(painter: &egui::Painter, text: &str, font: FontId, color: Color
     painter.layout_job(job)
 }
 
-/// Название с подсвеченными совпадениями, обрезанное по ширине
-fn marked(painter: &egui::Painter, title: &str, marks: &[std::ops::Range<usize>], font: FontId, width: f32) -> Arc<egui::Galley> {
+/// Текст с подсвеченными совпадениями, обрезанный по ширине
+fn marked(painter: &egui::Painter, title: &str, marks: &[std::ops::Range<usize>], font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
     if marks.is_empty() {
-        return truncated(painter, title, font, text(), width);
+        return truncated(painter, title, font, color, width);
     }
     let mut job = egui::text::LayoutJob::default();
-    let plain = egui::TextFormat::simple(font.clone(), text());
+    let plain = egui::TextFormat::simple(font.clone(), color);
     let hit = egui::TextFormat { color: accent(), font_id: FontId::new(font.size, semibold()), ..Default::default() };
     let mut at = 0;
     for m in marks {

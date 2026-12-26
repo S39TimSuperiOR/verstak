@@ -29,7 +29,7 @@ fn wanted(p: &Path) -> bool {
         ext.as_str(),
         "stl" | "3mf" | "obj" | "step" | "stp" | "m3d" | "a3d" | "cdw" | "frw" | "sldprt" | "sldasm" | "slddrw" | "ipt" | "iam" | "f3d" | "skp" | "3dm"
             | "blend" | "dwg" | "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "webp" | "heic" | "gif" | "tif" | "tiff" | "cdr" | "psd" | "ai" | "svg" | "gcode"
-            | "bgcode"
+            | "bgcode" | "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" | "cr2" | "cr3" | "nef" | "arw" | "dng"
     )
 }
 

@@ -1,5 +1,6 @@
 name = "Пустой проект"
 description = "Только папка и README"
+example = "Идеи на лето"
 
 readme = '''
 # {{name}}

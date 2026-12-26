@@ -2,7 +2,7 @@
 //! Хранятся в %APPDATA%\Verstak\config.toml
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,6 +63,13 @@ pub struct Config {
     pub fresh_places: bool,
     /// По какому шаблону создавали последний проект: он и предлагается первым
     pub template: String,
+    /// Чем человек занимается (см. work.rs). Нет — не выбирал, судим по его проектам
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Vec<String>>,
+    /// О занятиях уже спросили: в знакомстве или после обновления
+    pub work_asked: bool,
+    /// Ставить дату в начало имени новой папки
+    pub date_prefix: bool,
 }
 
 impl Default for Config {
@@ -96,18 +103,52 @@ impl Default for Config {
             slicer: String::new(),
             fresh_places: true,
             template: String::new(),
+            work: None,
+            work_asked: false,
+            date_prefix: false,
         }
     }
 }
 
 pub const STYLE_V: u32 = 3;
 
-/// Папка проектов для нового человека: похожая уже есть — она и нужна, иначе C:\Users\<имя>\Projects
-pub fn first_root() -> PathBuf {
+/// Где у людей обычно лежат проекты: свои папки, потом те, что заводят Visual Studio, GitHub Desktop и редакторы JetBrains
+pub fn known_roots() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let places = [Some(home.clone()), dirs::document_dir()];
-    let mut like = places.into_iter().flatten().flat_map(|d| ["Projects", "Проекты", "Мои проекты"].map(|n| d.join(n)));
-    like.find(|p| p.is_dir()).unwrap_or_else(|| home.join("Projects"))
+    let own = places.into_iter().flatten().flat_map(|d| ["Projects", "Проекты", "Мои проекты"].map(|n| d.join(n)));
+    let docs = dirs::document_dir().unwrap_or_else(|| home.clone());
+    let tools = [
+        home.join("source").join("repos"),
+        docs.join("GitHub"),
+        home.join("PycharmProjects"),
+        home.join("IdeaProjects"),
+        home.join("WebstormProjects"),
+        home.join("AndroidStudioProjects"),
+        home.join("repos"),
+        home.join("dev"),
+        home.join("code"),
+    ];
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in own.chain(tools).filter(|p| p.is_dir()) {
+        // «Projects» и «projects» — для Windows одна папка; «Документы» могут оказаться внутри домашней
+        if !out.iter().any(|o| o.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+            out.push(p);
+        }
+    }
+    // пустая «Projects» рядом с полной «source\repos» — не то место
+    out.sort_by_key(|p| std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none()));
+    out
+}
+
+/// Папка проектов для нового человека: похожая уже есть — она и нужна, иначе C:\Users\<имя>\Projects
+pub fn first_root() -> PathBuf {
+    known_roots().into_iter().next().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Projects"))
+}
+
+/// Папка коротко — от домашней: «source\repos»
+pub fn short(p: &Path) -> String {
+    dirs::home_dir().and_then(|h| Some(p.strip_prefix(h).ok()?.display().to_string())).filter(|s| !s.is_empty()).unwrap_or_else(|| p.display().to_string())
 }
 
 /// Папка с настройками и шаблонами: %APPDATA%\Verstak. Переменная VERSTAK_DATA_DIR подменяет её —

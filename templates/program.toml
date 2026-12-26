@@ -1,0 +1,70 @@
+name = "Программа"
+description = "Любой язык: исходники, тесты, документация, .gitignore на все случаи"
+work = ["code"]
+example = "Планировщик задач"
+
+dirs = [
+  "src",
+  "tests",
+  "docs",
+]
+
+readme = '''
+# {{name}}
+
+{{description}}
+
+## Как запустить
+
+1.
+
+## Что где лежит
+
+- `src/` — исходники
+- `tests/` — тесты
+- `docs/` — описание и заметки
+
+Пароли и токены держи в файле `.env`: он в .gitignore и на GitHub не попадёт.
+
+## Журнал
+
+- {{date}} — проект создан
+'''
+
+gitignore = '''
+# Сборка
+build/
+dist/
+out/
+target/
+bin/
+obj/
+*.o
+*.obj
+*.class
+
+# Зависимости
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Пароли и ключи
+.env
+.env.*
+!.env.example
+secrets.json
+secrets.yaml
+credentials.json
+*.pem
+*.key
+
+# Редакторы и система
+.vs/
+.idea/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+'''

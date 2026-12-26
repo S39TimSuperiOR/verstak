@@ -6,6 +6,7 @@ use crate::project::{self, Meta, NewProject, Project, Status};
 use crate::templates::{self, Template};
 use crate::theme;
 use crate::recent::Recent;
+use crate::work::{Work, Works};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use eframe::egui;
 use std::collections::HashMap;
@@ -217,6 +218,10 @@ pub struct VerstakApp {
     scan_cost: Duration,
     np: NewProject,
     tpl_idx: usize,
+    /// в списке шаблонов — и те, что для других занятий
+    tpl_all: bool,
+    /// чем человек занимается: выбрал сам или видно по его проектам
+    works: Works,
     has_git: bool,
     focus_name: bool,
 
@@ -392,8 +397,10 @@ impl VerstakApp {
             github: Default::default(),
             last_scan: None,
             scan_cost: Duration::ZERO,
-            np: NewProject { date_prefix: true, ..Default::default() },
+            np: NewProject::default(),
             tpl_idx: 0,
+            tpl_all: false,
+            works: Works::default(),
             has_git: false,
             focus_name: false,
             settings_open: false,
@@ -497,10 +504,38 @@ impl VerstakApp {
                 let _ = std::fs::write(&seen, b"");
             }
         }
+        app.find_works();
         app.watch_folders();
         app.find_slicers();
         app.rescan();
         app
+    }
+
+    /// Чем человек занимается: что выбрал, а если не выбирал — судим по его проектам
+    fn find_works(&mut self) {
+        self.works = match &self.cfg.work {
+            Some(ids) => Works::from_ids(ids),
+            None => Works::guess(&self.projects),
+        };
+        self.snippets.suit(self.works);
+    }
+
+    fn set_works(&mut self, works: Works) {
+        self.cfg.work = Some(works.ids());
+        if let Err(e) = self.cfg.save() {
+            self.notify(e, true);
+        }
+        self.find_works();
+    }
+
+    /// Что отметить заранее, пока человек не выбрал сам: по проектам, а если их ещё нет — по программам
+    fn likely_works(&self) -> Works {
+        if self.cfg.work.is_some() || !self.works.is_empty() {
+            return self.works;
+        }
+        let models = (!self.slicers.is_empty()).then_some(Work::Models);
+        let code = self.editor.is_some().then_some(Work::Code);
+        [models, code].into_iter().flatten().fold(Works::default(), Works::with)
     }
 
     /// Следить за папкой проектов и «Загрузками»: новые файлы появляются в списке сами
@@ -747,7 +782,7 @@ impl VerstakApp {
                 }
                 if let (Kind::Text, Some(e)) = (kind, &self.editor) {
                     if theme::icon_button(ui, ic::CODE).on_hover_text(format!("Открыть в {}", e.name)).clicked() {
-                        acts.push(Act::Editor(path.clone()));
+                        acts.push(Act::EditorAt(path.clone(), 0));
                     }
                 }
             });
@@ -1074,6 +1109,10 @@ impl VerstakApp {
             self.cfg.welcome_seen = true;
             let _ = self.cfg.save();
         }
+        if !self.cfg.work_asked {
+            self.cfg.work_asked = true;
+            let _ = self.cfg.save();
+        }
         if self.make_default_root() {
             self.watch_folders();
             self.rescan();
@@ -1202,8 +1241,11 @@ impl VerstakApp {
             }
             Act::EditorAt(p, line) => {
                 self.recent.push(&p);
+                // вместе с проектом: без папки редактор не видит ни соседних файлов, ни настроек
+                let own = self.projects.iter().filter(|x| !x.holds_projects && p.starts_with(&x.path)).max_by_key(|x| x.path.as_os_str().len());
+                let folder = own.and_then(|x| project::code_root(x, &p));
                 match &self.editor {
-                    Some(e) => actions::open_in_editor_at(&e.cmd, &p, line),
+                    Some(e) => actions::open_in_editor_at(&e.cmd, folder.as_deref(), &p, line),
                     None => actions::open_path(&p),
                 }
             }
@@ -1719,12 +1761,17 @@ impl VerstakApp {
     fn open_new_project(&mut self, group: Option<String>) {
         self.reload_templates();
         self.np = NewProject {
-            date_prefix: true,
+            date_prefix: self.cfg.date_prefix,
             group: group.or_else(|| self.group_filter.clone()).unwrap_or_default(),
             ..Default::default()
         };
-        // каждый обычно делает проекты одного рода: прошлый шаблон — первым
-        self.tpl_idx = self.templates.iter().position(|t| t.id == self.cfg.template).unwrap_or(0);
+        // каждый обычно делает проекты одного рода: прошлый шаблон — первым. Ещё не было или занятие сменилось — первый из своих
+        let own = templates::grouped(&self.templates, self.works, false);
+        let last = own.iter().flat_map(|g| g.1.iter().copied()).find(|&i| self.templates[i].id == self.cfg.template);
+        let main = self.works.main(&self.projects).map_or("", Work::name);
+        let first = own.iter().find(|g| g.0 == main).or(own.first()).and_then(|g| g.1.first().copied());
+        self.tpl_idx = last.or(first).unwrap_or(0);
+        self.tpl_all = false;
         self.has_git = crate::git::git_exe().is_some();
         self.new_open = true;
         self.focus_name = true;
@@ -1796,7 +1843,7 @@ impl VerstakApp {
                 }
             });
             ui.add_space(6.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название, например «BOM v2» или «Паспорт»").desired_width(f32::INFINITY));
+            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название, например «Заметки» или «План»").desired_width(f32::INFINITY));
             if !r.has_focus() && name.is_empty() {
                 r.request_focus();
             }
@@ -1892,44 +1939,80 @@ impl VerstakApp {
             };
             line(ui, "Шаблон", &mut |ui| {
                 let cur = self.templates.get(self.tpl_idx).map(|t| t.name.clone()).unwrap_or_default();
-                theme::combo("tpl", field, cur).show_ui(ui, |ui| {
-                    for (i, t) in self.templates.iter().enumerate() {
-                        ui.selectable_value(&mut self.tpl_idx, i, &t.name).on_hover_text(&t.description);
+                // полный список — отдельный: иначе он остался бы высотой с короткий. `full` — его имя, как его составляет ComboBox
+                let name = if self.tpl_all { "tpl_all" } else { "tpl" };
+                let full = ui.make_persistent_id(egui::IdSalt::new("tpl_all")).with("popup");
+                theme::combo(name, field, cur).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let groups = templates::grouped(&self.templates, self.works, self.tpl_all);
+                    for (head, list) in &groups {
+                        if !head.is_empty() {
+                            ui.add_space(4.0);
+                            theme::section(ui, head);
+                        }
+                        for &i in list {
+                            let t = &self.templates[i];
+                            if ui.selectable_label(i == self.tpl_idx, &t.name).on_hover_text(&t.description).clicked() {
+                                self.tpl_idx = i;
+                                ui.close();
+                            }
+                        }
+                    }
+                    let more = self.templates.len() - groups.iter().map(|g| g.1.len()).sum::<usize>();
+                    if more > 0 {
+                        ui.separator();
+                        let r = ui.selectable_label(false, format!("Все шаблоны · ещё {more}"));
+                        if r.on_hover_text("Остальные — для других занятий. Чем занимаешься, можно поменять в Настройках → Основное").clicked() {
+                            self.tpl_all = true;
+                            egui::Popup::open_id(ui.ctx(), full);
+                        }
                     }
                 });
             });
-            if let Some(t) = self.templates.get(self.tpl_idx) {
-                theme::hint(ui, &t.description);
-            }
+            let tpl = self.templates.get(self.tpl_idx).cloned().unwrap_or_default();
+            theme::hint(ui, &tpl.description);
+            // клиента и срок спрашиваем у тех, кто работает на заказ, остальное — если это есть в шаблоне
+            let asks = |key: &str| tpl.asks(key) || (key != "mcu" && self.works.has(Work::Orders));
+            let [client, mcu, deadline] = ["client", "mcu", "deadline"].map(asks);
             line(ui, "Название *", &mut |ui| {
-                let r = ui.add(np_edit(&mut self.np.name, "Метеостанция", field));
+                let r = ui.add(np_edit(&mut self.np.name, &tpl.example, field));
                 if std::mem::take(&mut self.focus_name) {
                     r.request_focus();
                 }
             });
-            line(ui, "Папка", &mut |ui| {
-                let cur = if self.np.group.is_empty() { "Без группы" } else { self.np.group.as_str() }.to_string();
-                theme::combo("grp", field, cur).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.np.group, String::new(), "Без группы");
-                    for g in &self.groups {
-                        ui.selectable_value(&mut self.np.group, g.clone(), g);
-                    }
+            if self.groups.is_empty() {
+                line(ui, "Папка", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.group, "не обязательно: общая для похожих", field));
                 });
-            });
-            line(ui, "", &mut |ui| {
-                ui.add(np_edit(&mut self.np.group, "…или впиши новую папку", field));
-            });
-            line(ui, "Клиент", &mut |ui| {
-                ui.add(np_edit(&mut self.np.client, "", field));
-            });
-            if self.templates.get(self.tpl_idx).is_some_and(|t| t.uses("mcu")) {
-                line(ui, "Контроллер", &mut |ui| {
-                    ui.add(np_edit(&mut self.np.mcu, "ESP32-S3, STM32F103…", field));
+            } else {
+                line(ui, "Папка", &mut |ui| {
+                    let cur = if self.np.group.is_empty() { "Без группы" } else { self.np.group.as_str() }.to_string();
+                    theme::combo("grp", field, cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.np.group, String::new(), "Без группы");
+                        for g in &self.groups {
+                            ui.selectable_value(&mut self.np.group, g.clone(), g);
+                        }
+                    });
+                });
+                line(ui, "", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.group, "…или впиши новую папку", field));
                 });
             }
-            line(ui, "Срок", &mut |ui| {
-                ui.add(np_edit(&mut self.np.deadline, "до 25.12", field));
-            });
+            if client {
+                line(ui, "Клиент", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.client, "", field));
+                });
+            }
+            if mcu {
+                line(ui, "Контроллер", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.mcu, "ATmega328, ESP32, STM32…", field));
+                });
+            }
+            if deadline {
+                line(ui, "Срок", &mut |ui| {
+                    ui.add(np_edit(&mut self.np.deadline, "до 25.12", field));
+                });
+            }
             line(ui, "Описание", &mut |ui| {
                 ui.add(egui::TextEdit::multiline(&mut self.np.description).desired_rows(2).desired_width(field));
             });
@@ -1952,13 +2035,16 @@ impl VerstakApp {
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
                 let btn = ui.add_enabled_ui(can, |ui| theme::primary_button(ui, "Создать")).inner.on_hover_text("Ctrl+Enter");
                 if btn.clicked() || (can && enter) {
-                    let tpl = self.templates[self.tpl_idx].clone();
-                    if !tpl.uses("mcu") {
-                        self.np.mcu.clear(); // вписали, а потом выбрали шаблон без контроллера
+                    // вписали, а потом выбрали шаблон, где об этом не спрашиваем
+                    for (asked, text) in [(client, &mut self.np.client), (mcu, &mut self.np.mcu), (deadline, &mut self.np.deadline)] {
+                        if !asked {
+                            text.clear();
+                        }
                     }
                     match project::create(&self.cfg.projects_root, &self.np, &tpl, self.cfg.git_init, &today()) {
                         Ok(p) => {
-                            self.cfg.template = tpl.id;
+                            self.cfg.template = tpl.id.clone();
+                            self.cfg.date_prefix = self.np.date_prefix;
                             created = Some(p);
                         }
                         Err(e) => error = Some(e),
@@ -1977,7 +2063,7 @@ impl VerstakApp {
         }
         if let Some(p) = created {
             self.new_open = false;
-            let _ = self.cfg.save(); // запомнить шаблон и галочку git init
+            let _ = self.cfg.save(); // запомнить шаблон и галочки
             let _ = actions::open_path(&p);
             self.notify(format!("Создан: {}", p.display()), false);
             self.rescan();
@@ -2108,6 +2194,7 @@ impl eframe::App for VerstakApp {
                     (self.projects, self.groups, self.places) = (scan.projects, scan.groups, scan.places);
                     self.scan_cost = self.last_scan.map_or(Duration::ZERO, |t| t.elapsed());
                     self.have = home::kinds_present(self.projects.iter().chain(&self.places));
+                    self.find_works();
                     self.scan_gen += 1;
                     self.scan_rx = None;
                     let c = ctx.clone();
@@ -2330,10 +2417,15 @@ impl eframe::App for VerstakApp {
         theme::set_backdrop(ctx, &backdrop);
         self.backdrop = Some(backdrop);
         theme::set_panel(ctx, panel);
+        // открыт диалог — колесо листает его, а не список под ним
+        let wheel = self.dialog_open().then(|| ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta)));
         ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
             ui.set_clip_rect(panel);
             self.panel_ui(ui, panel);
         });
+        if let Some(wheel) = wheel {
+            ctx.input_mut(|i| i.smooth_scroll_delta = wheel);
+        }
         if self.dialog_open() {
             // диалог открыт: список под ним приглушён и не ловит щелчки
             ui.interact(panel, ui.scope_id().with("dim"), egui::Sense::click_and_drag());
@@ -2366,15 +2458,25 @@ impl eframe::App for VerstakApp {
             self.rescan();
         }
         let found = self.scan_rx.is_none().then(|| self.projects.iter().filter(|p| !p.holds_projects).count());
-        match self.help.ui(ctx, &self.cfg.projects_root, found) {
-            Some(crate::help::HelpAct::TourDone) => self.tour_done(),
-            Some(crate::help::HelpAct::PickFolder) => self.pick_root(),
-            Some(crate::help::HelpAct::SetPassword) => {
-                self.tour_done();
-                self.open_settings(Some(SetTab::Data));
-                self.lock_form = Some(settings_ui::LockForm::new(!self.cfg.usb_lock.is_empty()));
+        // пользовался Верстаком ещё до выбора занятий — один раз спросим, когда панель открыта и ничем не занята
+        let shown = !self.cfg.dock_right || self.drawer == Drawer::Open;
+        let idle = self.viewer.is_none() && self.search.is_empty() && !self.dialog_open();
+        if self.cfg.welcome_seen && !self.cfg.work_asked && shown && idle && self.last_scan.is_some() && self.scan_rx.is_none() {
+            self.help.ask_work();
+        }
+        let facts = crate::help::Facts { root: &self.cfg.projects_root, found, works: self.likely_works(), chosen: self.cfg.work.is_some() };
+        for act in self.help.ui(ctx, &facts) {
+            match act {
+                crate::help::HelpAct::TourDone => self.tour_done(),
+                crate::help::HelpAct::Work(works) => self.set_works(works),
+                crate::help::HelpAct::PickFolder => self.pick_root(),
+                crate::help::HelpAct::Folder(p) => self.set_root(p),
+                crate::help::HelpAct::SetPassword => {
+                    self.tour_done();
+                    self.open_settings(Some(SetTab::Data));
+                    self.lock_form = Some(settings_ui::LockForm::new(!self.cfg.usb_lock.is_empty()));
+                }
             }
-            None => {}
         }
         let was_ready = self.update.ready();
         if let Some((m, e)) = self.update.tick(self.cfg.check_updates) {

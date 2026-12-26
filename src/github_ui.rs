@@ -57,6 +57,7 @@ struct PublishDlg {
     name: String,
     description: String,
     created_git: bool,
+    created_ignore: bool,
     check: Checking,
     restart_history: bool,
     confirm_secrets: bool,
@@ -179,7 +180,7 @@ fn problems(ui: &mut egui::Ui, c: &Check, sending: bool, confirmed: &mut bool) -
             note(ui, &format!("…и ещё {}", c.findings.len() - 12), theme::orange());
         }
         if c.findings.iter().any(|f| !f.past()) {
-            note(ui, "Лучше вынести их в secrets.h (он в .gitignore).", theme::text_2());
+            note(ui, "Лучше держать их в отдельном файле и вписать его в .gitignore: .env у программы, secrets.h у прошивки.", theme::text_2());
         }
         let past = c.findings.iter().any(|f| f.past());
         if past {
@@ -325,9 +326,9 @@ impl GitHubUi {
     }
 
     fn start_publish(&mut self, dir: PathBuf, name: String, description: String) {
-        let created_git = !dir.join(".git").exists();
+        let (created_git, created_ignore) = (!dir.join(".git").exists(), !dir.join(".gitignore").exists());
         let d = dir.clone();
-        self.publish = Some(PublishDlg { dir, name, description, created_git, check: Checking::start(move || git::prepare(&d)), restart_history: true, confirm_secrets: false, ask_public: false });
+        self.publish = Some(PublishDlg { dir, name, description, created_git, created_ignore, check: Checking::start(move || git::prepare(&d)), restart_history: true, confirm_secrets: false, ask_public: false });
     }
 
     /// После неудачи проверяем файлы заново: причина могла быть в них
@@ -417,6 +418,9 @@ impl GitHubUi {
                 let _ = std::fs::remove_dir_all(p.dir.join(".git"));
             } else {
                 git::unstage_all(&p.dir);
+            }
+            if p.created_ignore {
+                git::drop_ignore(&p.dir);
             }
         }
     }
@@ -603,7 +607,12 @@ impl GitHubUi {
             Some(Err(e)) => note(ui, e, theme::red()),
             Some(Ok(c)) => {
                 ui.label(format!("Попадёт файлов: {}", c.files));
-                note(ui, "Не попадут файлы из .gitignore: сборка, логи, архивы, secrets.h…", theme::text_2());
+                let ignored = if p.created_ignore {
+                    "Добавил в проект файл .gitignore: пароли (.env, secrets.h), скачанные библиотеки и сборка на GitHub не попадут. Его можно поправить."
+                } else {
+                    "Не попадёт то, что перечислено в файле .gitignore проекта."
+                };
+                note(ui, ignored, theme::text_2());
                 let blocked = problems(ui, c, true, &mut p.confirm_secrets);
                 old_history = c.old_history;
                 if old_history {
@@ -632,7 +641,7 @@ impl GitHubUi {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(ready, |ui| {
                     go = theme::primary_button(ui, "Загрузить приватно").on_hover_text("Видишь только ты").clicked();
-                    if theme::ghost_button(ui, "Загрузить публично…").on_hover_text("Увидят все — для программ, которые хочешь раздавать (как Верстак)").clicked() {
+                    if theme::ghost_button(ui, "Загрузить публично…").on_hover_text("Увидят все — для того, чем хочешь поделиться").clicked() {
                         p.ask_public = true;
                     }
                 });

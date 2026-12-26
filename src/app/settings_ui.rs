@@ -204,8 +204,12 @@ impl VerstakApp {
         self.settings_autostart_was = self.settings_draft.autostart;
         self.settings_root_text = self.cfg.projects_root.display().to_string();
         self.editors = actions::editors();
+        self.has_git = crate::git::git_exe().is_some();
         if let Some(e) = &self.editor {
             self.settings_draft.editor_cmd = e.cmd.clone(); // выбранного может не быть на этом компьютере — показываем тот, что работает
+            if !self.editors.iter().any(|x| x.cmd == e.cmd) {
+                self.editors.push(e.clone()); // свой — рядом с найденными
+            }
         }
         if let Some(t) = tab {
             self.settings_tab = t;
@@ -289,6 +293,17 @@ impl VerstakApp {
         let d = &mut self.settings_draft;
         match self.settings_tab {
             SetTab::Main => {
+                let works = d.work.as_ref().map_or(self.works, |w| Works::from_ids(w));
+                let how = if d.work.is_none() && !works.is_empty() { " Отмечено то, что видно по твоим проектам." } else { "" };
+                let help = format!("Можно несколько. Под это подстраиваются шаблоны, порядок фильтров, «Свежее» и подсказки, а файлы видны и открываются любые.{how}");
+                row(ui, "Чем занимаешься", &help, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for w in Work::ALL {
+                        if theme::chip_icon(ui, w.icon(), w.name(), works.has(w)).on_hover_text(w.about()).clicked() {
+                            d.work = Some(works.toggled(w).ids());
+                        }
+                    }
+                });
                 row(ui, "Папка проектов", "Здесь Верстак ищет проекты: каждая папка внутри — проект или группа проектов. Папки, чьё имя начинается с «_» или с точки, он пропускает.", |ui| {
                     let button = if cfg!(windows) { theme::button_width(ui, "Выбрать…") + ui.spacing().item_spacing.x } else { 0.0 };
                     ui.add(egui::TextEdit::singleline(&mut self.settings_root_text).desired_width((ui.available_width() - button).max(120.0)));
@@ -298,20 +313,26 @@ impl VerstakApp {
                         }
                     }
                 });
-                row(ui, "Слайсер", "Сюда уходят модели по кнопке «В слайсер». Остальные найденные — в меню файла.", |ui| {
-                    let found: Vec<(String, String)> = self.slicers.iter().map(|s| (s.name.clone(), s.setting())).collect();
-                    program_combo(ui, "slicer", &mut d.slicer, "Как в Windows (открывает STL)", &found, "Программа-слайсер");
-                });
-                row(ui, "Редактор кода", "Кнопка редактора у проектов с кодом.", |ui| {
-                    let found: Vec<(String, String)> = self.editors.iter().map(|e| (e.name.clone(), e.cmd.clone())).collect();
-                    program_combo(ui, "editor", &mut d.editor_cmd, "Не нужен", &found, "Редактор кода");
-                });
-                row(ui, "Свежее", "Скачал модель или документ — он появится в «Свежем» и в поиске рядом с проектами.", |ui| {
+                if works.on(Work::Code) || works.on(Work::Boards) {
+                    row(ui, "Редактор кода", "Кнопка редактора — у проектов с кодом и у исходников.", |ui| {
+                        let found: Vec<(String, String)> = self.editors.iter().map(|e| (e.name.clone(), e.cmd.clone())).collect();
+                        program_combo(ui, "editor", &mut d.editor_cmd, "Не нужен", &found, "Редактор кода");
+                    });
+                }
+                if works.on(Work::Models) {
+                    row(ui, "Слайсер", "Сюда уходят модели по кнопке «В слайсер». Остальные найденные — в меню файла.", |ui| {
+                        let found: Vec<(String, String)> = self.slicers.iter().map(|s| (s.name.clone(), s.setting())).collect();
+                        program_combo(ui, "slicer", &mut d.slicer, "Как в Windows (открывает STL)", &found, "Программа-слайсер");
+                    });
+                }
+                row(ui, "Свежее", "Скачал файл — он появится в «Свежем» и в поиске рядом с проектами.", |ui| {
                     ui.checkbox(&mut d.fresh_places, "Показывать «Загрузки» и рабочий стол");
                 });
-                row(ui, "Новые проекты", "Чтобы сразу вести версии (нужен установленный Git).", |ui| {
-                    ui.checkbox(&mut d.git_init, "Создавать git-репозиторий");
-                });
+                if self.has_git || works.on(Work::Code) || works.on(Work::Boards) {
+                    row(ui, "Новые проекты", "Чтобы сразу вести версии (нужен установленный Git).", |ui| {
+                        ui.checkbox(&mut d.git_init, "Создавать git-репозиторий");
+                    });
+                }
                 row(ui, "Запуск", "Язычок появится сам после включения компьютера.", |ui| {
                     ui.checkbox(&mut d.autostart, "Вместе с Windows");
                 });
@@ -565,6 +586,8 @@ impl VerstakApp {
             self.settings_draft.sort = self.cfg.sort.clone();
             self.settings_draft.view = self.cfg.view.clone();
             self.settings_draft.template = self.cfg.template.clone();
+            self.settings_draft.date_prefix = self.cfg.date_prefix;
+            self.settings_draft.work_asked = self.cfg.work_asked;
             self.settings_draft.welcome_seen = self.cfg.welcome_seen;
             self.settings_draft.usb_lock = self.cfg.usb_lock.clone(); // меняется своей кнопкой
             self.cfg = self.settings_draft.clone();
@@ -597,6 +620,7 @@ impl VerstakApp {
                 self.apply_window_level(ctx);
             }
             self.editor = actions::editor(&self.cfg.editor_cmd);
+            self.find_works();
             if old.slicer != self.cfg.slicer {
                 self.find_slicers();
             }

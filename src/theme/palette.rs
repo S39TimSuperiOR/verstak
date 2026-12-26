@@ -506,15 +506,14 @@ pub static THEMES: [Theme; 5] = [EMERALD, COBALT, MERLOT, OPAL, NEON];
 /// Метка типа: заливка и текст. Приглушённые тона — чтобы список не пестрил
 pub fn kind(kind: &str, t: &Theme) -> (Color32, Color32) {
     let (dark, light) = match kind {
-        "Rust" | "Flutter" => ((rgba(86, 152, 182, 0.22), 0x9FD4EA), (0xF1D7C6, 0x8C4A22)),
         "G-code" | "DWG" => ((rgba(78, 164, 172, 0.22), 0x9ADDE2), (0xCFE5E9, 0x23586A)),
         "KiCad" | "Плата" | "Sprint Layout" | "Gerber" | "Proteus" => ((rgba(64, 178, 126, 0.22), 0x8CE0B8), (0xCBE8D8, 0x1E6647)),
         "PDF" => ((rgba(206, 118, 96, 0.22), 0xEEA795), (0xF4CFC9, 0x9E3629)),
-        "ESP-IDF" | "PlatformIO" | "Arduino" | "STM32Cube" | "Make" | "Код" | "Прошивка" => ((rgba(206, 146, 84, 0.22), 0xF0C691), (0xF5DEC0, 0x7D4B0E)),
+        k if k == "Прошивка" || crate::code::is(k) => ((rgba(206, 146, 84, 0.22), 0xF0C691), (0xF5DEC0, 0x7D4B0E)),
         "3D" => ((rgba(142, 122, 206, 0.24), 0xCABDF3), (0xDED6F2, 0x54409A)),
         "Макет" => ((rgba(196, 170, 80, 0.20), 0xE8D690), (0xF1E6BC, 0x665409)),
         "Docs" => ((rgba(98, 132, 214, 0.24), 0xB4C8F9), (0xD3DFF6, 0x2C4C92)),
-        "Фото" => ((rgba(200, 104, 148, 0.22), 0xF2B1CC), (0xF5D3E0, 0x8E3459)),
+        "Фото" | "Видео" | "Монтаж" | "Звук" | "Музыка" => ((rgba(200, 104, 148, 0.22), 0xF2B1CC), (0xF5D3E0, 0x8E3459)),
         "Папка" => return (veil(t.accent, 0.15), mix(t.accent, t.text, 0.5)),
         _ => ((rgba(150, 160, 168, 0.18), 0xC6CED4), (0xE6E3DC, 0x525C59)),
     };

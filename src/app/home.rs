@@ -1,6 +1,7 @@
 //! Главный экран: поиск, фильтры, «Свежее», проекты.
 
 use super::*;
+use crate::code::{self, CODE};
 use crate::fresh::{self, Folder, Part};
 use crate::index::Hit;
 use crate::kompas::Format;
@@ -19,11 +20,12 @@ pub(super) const CATEGORIES: &[(&str, &[&str])] = &[
     ("3D", &["3D", "G-code"]),
     ("Чертежи", &["DWG"]),
     ("Платы", &["KiCad", "Плата", "Sprint Layout", "Gerber", "Proteus"]),
-    ("Код", &["ESP-IDF", "PlatformIO", "Arduino", "STM32Cube", "Make", "Rust", "Flutter", "Прошивка", "Код"]),
+    (CODE, &[CODE, "Прошивка"]),
     ("PDF", &["PDF"]),
     ("Документы", &["Docs"]),
     ("Фото", &["Фото"]),
     ("Макеты", &["Макет"]),
+    ("Видео и звук", &["Видео", "Монтаж", "Звук", "Музыка"]),
     ("Архивы", &["Архив"]),
 ];
 
@@ -100,6 +102,7 @@ struct ViewKey {
     pins: usize,
     recent: Option<(PathBuf, i64)>,
     open: Option<PathBuf>,
+    works: Works,
 }
 
 /// Готовый к показу список. Пересчитывается, только когда изменился запрос, фильтр или содержимое.
@@ -183,7 +186,8 @@ impl Nav {
 
 fn in_category(cat: usize, kind: &str) -> bool {
     let kinds = CATEGORIES[cat.min(CATEGORIES.len() - 1)].1;
-    kinds.is_empty() || kinds.contains(&kind)
+    // у проекта с кодом метка — это язык: Python, C#…
+    kinds.is_empty() || kinds.contains(&kind) || (kinds.contains(&CODE) && code::is(kind))
 }
 
 /// Какие типы файлов есть хоть где-нибудь: по одному ответу на каждую из `CATEGORIES`
@@ -204,7 +208,7 @@ fn doc_kind(d: &crate::index::Doc) -> &'static str {
     } else if listed(d) || matches!(ext.as_str(), "md" | "txt") {
         "Docs"
     } else {
-        "Код"
+        CODE
     }
 }
 
@@ -254,6 +258,7 @@ impl VerstakApp {
             pins: self.cfg.pinned.len(),
             recent: self.recent.items.first().map(|r| (r.path.clone(), r.at)),
             open: self.home.open.clone(),
+            works: self.works,
         };
         if self.view.key.as_ref() == Some(&key) {
             return;
@@ -271,8 +276,10 @@ impl VerstakApp {
             let mut found: Vec<(i32, Arc<FileEntry>, String, bool)> = Vec::new();
             let sources = self.projects.iter().zip(ok.iter().copied()).chain(self.places.iter().map(|p| (p, places)));
             for (p, pass) in sources {
-                for f in &p.files {
-                    let Some(score) = q.score(&f.key, &f.ctx, f.at).filter(|_| q.in_name(&f.key) || q.in_name(&f.dirs)) else { continue };
+                for f in p.all() {
+                    // исходники — только по имени файла: по папке «src» нашлись бы сотни
+                    let named = || q.in_name(&f.key) || (f.kind != CODE && q.in_name(&f.dirs));
+                    let Some(score) = q.score(&f.key, &f.ctx, f.at).filter(|_| named()) else { continue };
                     let place = match f.rel.rsplit_once(" / ") {
                         Some((dir, _)) => format!("{} / {dir}", p.title()),
                         None => p.title(),
@@ -315,9 +322,10 @@ impl VerstakApp {
                         || self.projects.iter().zip(&ok).any(|(p, ok)| *ok && d.path.starts_with(&p.path)))
             };
             let mut named: Vec<(i32, usize)> = Vec::new();
+            let known: HashSet<&Path> = found.iter().map(|f| f.1.path.as_path()).collect();
             for (i, d) in self.index.docs.iter().enumerate() {
-                // PDF и документы уже есть среди файлов проекта
-                if !listed(d) && q.in_name(&d.key) {
+                // PDF, документы и последние исходники уже есть среди файлов проекта
+                if !listed(d) && !known.contains(d.path.as_path()) && q.in_name(&d.key) {
                     if let Some(s) = q.score(&d.key, &crate::search::Key::default(), d.at) {
                         if allowed(d) {
                             named.push((s, i));
@@ -333,11 +341,13 @@ impl VerstakApp {
             }
         } else {
             let sources = self.projects.iter().zip(&ok).filter(|(_, ok)| **ok).map(|(p, _)| p);
-            v.fresh = fresh::folders(sources, |f| !f.old && f.at.is_some() && in_category(cat, f.kind), 2);
+            // правки в коде — тем, кто его пишет; под фильтром «Код» — всем
+            let code = if CATEGORIES[cat].0 == CODE { 3 } else { self.works.on(Work::Code) as usize };
+            v.fresh = fresh::folders(sources, |f| !f.old && f.at.is_some() && in_category(cat, f.kind), 2, code);
             if places {
                 // из «Загрузок» — только то, с чем здесь работают, и одной строкой
-                let useful = |f: &FileEntry| f.at.is_some() && in_category(cat, f.kind) && !(cat == 0 && matches!(f.kind, "Фото" | "Архив" | "Прошивка"));
-                v.fresh.extend(fresh::folders(&self.places, useful, 1));
+                let useful = |f: &FileEntry| f.at.is_some() && in_category(cat, f.kind) && !(cat == 0 && (project::is_media(f.kind) || matches!(f.kind, "Архив" | "Прошивка")));
+                v.fresh.extend(fresh::folders(&self.places, useful, 1, 0));
             }
             v.fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
             v.recent = self
@@ -348,7 +358,7 @@ impl VerstakApp {
                 .filter(|(r, dir)| *dir || r.path.is_file())
                 .map(|(r, dir)| {
                     let name = r.path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    (r.path.clone(), if dir { "Папка" } else { project::file_kind(&name).unwrap_or("Код") }, r.at)
+                    (r.path.clone(), if dir { "Папка" } else { project::kind_of_file(&name) }, r.at)
                 })
                 .filter(|(_, kind, _)| cat == 0 || in_category(cat, kind))
                 .take(12)
@@ -365,7 +375,7 @@ impl VerstakApp {
         }
         for path in [&self.home.open, &self.home.was_open].into_iter().flatten() {
             if let Some(p) = self.projects.iter().find(|p| p.path == *path) {
-                v.inside.insert(path.clone(), fresh::folders([p], |f| in_category(cat, f.kind), usize::MAX));
+                v.inside.insert(path.clone(), fresh::folders([p], |f| in_category(cat, f.kind), usize::MAX, usize::MAX));
             }
         }
         v.query = Some(q);
@@ -419,8 +429,8 @@ impl VerstakApp {
         self.status_strip(ui);
         let hint = match self.tab {
             Tab::Clip => "Найти в буфере и заготовках",
-            _ if ui.available_width() < 345.0 => "Деталь, папка или текст",
-            _ => "Деталь, папка, проект или текст внутри файла",
+            _ if ui.available_width() < 345.0 => "Файл, папка или текст",
+            _ => "Файл, папка, проект или текст внутри файла",
         };
         // щёлкнули по списку и начали печатать: курсора в поиске уже нет, но буквы всё равно идут туда
         let typed: String = if ui.memory(|m| m.focused().is_none()) && !self.dialog_open() && !egui::Popup::is_any_open(ui.ctx()) {
@@ -516,9 +526,11 @@ impl VerstakApp {
                 _ => CATEGORIES[i].0.to_string(),
             };
             // показываем только типы, которые вообще есть у пользователя; не поместившиеся — в «Ещё»
-            let have: Vec<usize> = (0..CATEGORIES.len())
+            let mut have: Vec<usize> = (0..CATEGORIES.len())
                 .filter(|&c| c == 0 || c == self.category || self.have.get(c) == Some(&true))
                 .collect();
+            // то, чем человек занимается, — первым
+            have.sort_by_key(|&c| c != 0 && !CATEGORIES[c].1.iter().any(|k| self.works.does(k)));
             let room = ui.available_width() - theme::BTN_H - 6.0;
             let width = |c: &usize| theme::button_width(ui, &label(*c)) + 6.0;
             let mut shown = have.clone();
@@ -537,7 +549,7 @@ impl VerstakApp {
             let mut pick = None;
             for c in shown {
                 // в PDF, документах и коде совпадение может быть внутри файла — их не гасим
-                let inside = CATEGORIES[c].1.iter().any(|k| matches!(*k, "PDF" | "Docs" | "Код"));
+                let inside = CATEGORIES[c].1.iter().any(|k| matches!(*k, "PDF" | "Docs" | CODE));
                 let none = searching && counts.get(c) == Some(&0) && c != self.category && !inside;
                 if ui.scope(|ui| {
                     if none {
@@ -973,7 +985,7 @@ impl VerstakApp {
 
     /// Строка файла: кнопки, меню, клавиши и перетаскивание одинаковы во всех списках.
     /// `paths` — форматы одной детали, лучший первым; `open` — что сделать по щелчку; `extra` — ещё одна кнопка
-    /// справа (значок, подсказка, действие); `always` — «В слайсер» видна и без наведения.
+    /// справа (значок, подсказка, действие); `always` — главная кнопка видна и без наведения: модель — в слайсер, исходник — в редактор.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn file_line(
         &self,
@@ -989,12 +1001,15 @@ impl VerstakApp {
     ) {
         let main = &paths[0];
         let print = if self.slicers.is_empty() { None } else { slicer::best(paths.iter().map(|p| p.as_path())) };
+        // найденная строка исходника и так открывается в редакторе по щелчку
+        let edit = self.editor.as_ref().filter(|_| print.is_none() && row.kind == CODE && !matches!(open, Act::EditorAt(..)));
         // в узкой панели важнее название файла: от кнопки остаётся значок
-        let label = if ui.available_width() < 330.0 { "" } else { "В слайсер" };
-        let slice_w = if label.is_empty() { theme::BTN_H } else { theme::button_width(ui, label) + 20.0 };
+        let label = if ui.available_width() < 330.0 { "" } else { edit.map_or("В слайсер", |e| e.name.as_str()) };
+        let main_w = if label.is_empty() { theme::BTN_H } else { theme::button_width(ui, label) + 20.0 };
+        let has_main = print.is_some() || edit.is_some();
         row.selected = nav.item();
-        row.actions = 58.0 + if print.is_some() { slice_w + 2.0 } else { 0.0 } + if extra.is_some() { 30.0 } else { 0.0 };
-        row.idle = if always && print.is_some() { slice_w } else { 0.0 };
+        row.actions = 58.0 + if has_main { main_w + 2.0 } else { 0.0 } + if extra.is_some() { 30.0 } else { 0.0 };
+        row.idle = if always && has_main { main_w } else { 0.0 };
         let (r, spot) = theme::row(ui, (id, main), &row);
         if let Some(s) = spot {
             theme::row_actions(ui, &s, |ui| {
@@ -1009,6 +1024,9 @@ impl VerstakApp {
                     if theme::icon_text(ui, ic::PRINTER, label).on_hover_text(hint).clicked() {
                         acts.push(Act::Slice(paths.to_vec(), None));
                     }
+                }
+                if edit.is_some_and(|e| theme::icon_text(ui, ic::CODE, label).on_hover_text(format!("Открыть в {} вместе с проектом (Shift+Enter)", e.name)).clicked()) {
+                    acts.push(Act::EditorAt(main.clone(), 0));
                 }
                 if s.full {
                     if let Some((icon, hint, act)) = extra {
@@ -1032,6 +1050,8 @@ impl VerstakApp {
         } else if k.shift_enter && (print.is_some() || (!self.slicers.is_empty() && paths.iter().any(|p| crate::kompas::is_source(p)))) {
             // у модели Fusion или SolidWorks кнопки нет, но если рядом есть её STL — откроется он
             acts.push(Act::Slice(paths.to_vec(), None));
+        } else if k.shift_enter && edit.is_some() {
+            acts.push(Act::EditorAt(main.clone(), 0));
         }
         if r.drag_started() {
             acts.push(Act::Drag(vec![main.clone()]));
@@ -1056,7 +1076,11 @@ impl VerstakApp {
             indent,
             ..Default::default()
         };
-        self.file_line(ui, id, row, &p.paths(), Act::Preview(p.main().path.clone(), sib.to_vec()), None, always, nav, acts);
+        let path = p.main().path.clone();
+        // страницу сайта смотрят в браузере
+        let page = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let open = if page { Act::Open(path) } else { Act::Preview(path, sib.to_vec()) };
+        self.file_line(ui, id, row, &p.paths(), open, None, always, nav, acts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1084,16 +1108,18 @@ impl VerstakApp {
         let kind = doc_kind(d);
         let place = match (d.page, h.line) {
             (Some(pg), _) => format!("{} · стр. {}", d.project, pg + 1),
-            (None, Some(l)) if kind == "Код" && !h.snippet.is_empty() => format!("{} · строка {l}", d.project),
+            (None, Some(l)) if kind == CODE && !h.snippet.is_empty() => format!("{} · строка {l}", d.project),
             _ => d.project.clone(),
         };
         let sub = if h.snippet.is_empty() { place } else { format!("{place} · {}", h.snippet) };
+        let from = sub.len() - h.snippet.len();
+        let sub_marks = self.marks(&h.snippet).into_iter().map(|m| from + m.start..from + m.end).collect();
         let open = match (d.page, h.line) {
             (Some(pg), _) => Act::PreviewPage(d.path.clone(), pg),
-            (None, Some(l)) if kind == "Код" && self.editor.is_some() => Act::EditorAt(d.path.clone(), l),
+            (None, Some(l)) if kind == CODE && self.editor.is_some() => Act::EditorAt(d.path.clone(), l),
             _ => Act::Preview(d.path.clone(), Vec::new()),
         };
-        let row = theme::Row { kind, title: &name, marks: self.marks(&name), sub: &sub, height: 46.0, ..Default::default() };
+        let row = theme::Row { kind, title: &name, marks: self.marks(&name), sub: &sub, sub_marks, height: 46.0, ..Default::default() };
         // у PDF каждая страница — свой результат
         self.file_line(ui, &format!("hit{:?}", d.page), row, &[d.path.clone()], open, None, false, nav, acts);
     }
@@ -1189,9 +1215,9 @@ impl VerstakApp {
                 return;
             }
             self.project_buttons(ui, i, open, acts);
-            if !p.files.is_empty() {
+            if p.count() > 0 {
                 egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 8, top: 2, bottom: 2 }).show(ui, |ui| {
-                    if theme::disclosure(ui, id, open, &format!("Файлы · {}", p.files.len())).clicked() {
+                    if theme::disclosure(ui, id, open, &format!("Файлы · {}", p.count())).clicked() {
                         acts.push(Act::Expand((!open).then(|| p.path.clone())));
                     }
                 });
@@ -1222,8 +1248,8 @@ impl VerstakApp {
         if !place.is_empty() {
             sub.push(place.to_string());
         }
-        if small && !p.files.is_empty() {
-            sub.push(plural(p.files.len(), "файл", "файла", "файлов"));
+        if small && p.count() > 0 {
+            sub.push(plural(p.count(), "файл", "файла", "файлов"));
         }
         for x in [&p.meta.client, &p.meta.mcu] {
             if !x.is_empty() {
@@ -1234,22 +1260,21 @@ impl VerstakApp {
             sub.push(format!("срок {}", p.meta.deadline));
         }
         let about: Vec<&str> = p.kinds.iter().copied().filter(|k| *k != "git").collect();
-        if sub.is_empty() {
-            sub.push(if !about.is_empty() { about.join(", ") } else if p.has_meta { "пока пусто".into() } else { "git".into() });
-        }
         let main = about.first().copied().unwrap_or(if p.has_meta { "Папка" } else { "git" });
+        if sub.is_empty() {
+            // что ещё есть в проекте, кроме главного: оно уже на метке (в списке строк меток нет)
+            sub.extend(match about.len() {
+                0 if p.has_meta => Some("пока пусто".to_string()),
+                n if n > usize::from(!small) => Some(about[usize::from(!small)..].iter().map(|k| kind_label(k)).collect::<Vec<_>>().join(", ")),
+                _ => None,
+            });
+        }
         // у проектов с моделями вместо значка — картинка последней детали
         let thumb = (main == "3D")
             .then(|| p.files.iter().filter(|f| f.kind == "3D" && !f.old).max_by_key(|f| f.at))
             .flatten()
             .and_then(|f| self.thumbs.borrow_mut().get(&f.path, f.at));
-        let badge = match main {
-            "Папка" => None,
-            "Docs" => Some("Документы"),
-            "DWG" => Some("Чертежи"),
-            k => Some(k),
-        };
-        let badges: Vec<(String, bool)> = badge.filter(|_| !small).map(|b| (b.to_string(), false)).into_iter().collect();
+        let badges: Vec<(String, bool)> = (!small && main != "Папка").then(|| (kind_label(main).to_string(), false)).into_iter().collect();
         let editor = self.editor.as_ref().filter(|_| small && is_code(p));
         let mark = p.meta.status == Status::Active || p.meta.status == Status::Waiting;
         let (r, spot) = theme::row(ui, ("project", &p.path), &theme::Row {
@@ -1387,6 +1412,11 @@ impl VerstakApp {
         }
         if inside.len() > n && more(ui, &format!("Ещё {}", plural(inside.len() - n, "папка", "папки", "папок"))) {
             acts.push(Act::More(Some(p.path.clone()), n + 20));
+        } else if p.sources > p.code.len() {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                theme::hint(ui, &format!("Здесь последние {} исходников из {}, остальные найдёт поиск", p.code.len(), p.sources));
+            });
         }
         ui.add_space(4.0);
     }
@@ -1496,9 +1526,18 @@ impl VerstakApp {
     }
 }
 
+/// Как тип называется на экране
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "Docs" => "Документы",
+        "DWG" => "Чертежи",
+        k => k,
+    }
+}
+
 /// Есть что открыть в редакторе кода и терминале
 fn is_code(p: &Project) -> bool {
-    p.kinds.iter().any(|k| *k == "git" || in_category(4, k))
+    p.kinds.iter().any(|k| matches!(*k, "git" | "Прошивка") || code::is(k))
 }
 
 /// Строки списка на общей карточке

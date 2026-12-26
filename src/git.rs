@@ -688,13 +688,59 @@ pub fn check(dir: &Path, all: bool) -> Result<Check, String> {
     Ok(Check { status: st, files: names.len(), findings, big: big_files(dir, &names), nested: nested(dir), old_history: false })
 }
 
-/// Подготовить папку к первой загрузке: git init (если нужно) и проверки
+/// С чего начинается .gitignore, если его в проекте нет: без него на GitHub ушло бы всё подряд, вместе с паролями
+const IGNORE: &str = "\
+# Пароли и ключи: на GitHub им не место
+.env
+.env.*
+!.env.example
+secrets.h
+secrets.json
+secrets.yaml
+credentials.json
+*.pem
+
+# Чужие библиотеки и сборка: их скачают или соберут заново
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.gradle/
+.pio/
+
+# Редакторы и система
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+";
+
+fn ignore_text(dir: &Path) -> String {
+    let made: Vec<String> = crate::project::made_dirs(dir).into_iter().filter(|d| !IGNORE.lines().any(|l| l == d)).collect();
+    if made.is_empty() { IGNORE.into() } else { format!("{IGNORE}\n# Создаёт сборка этого проекта\n{}\n", made.join("\n")) }
+}
+
+/// Загрузку отменили — убираем .gitignore, который сами и добавили
+pub fn drop_ignore(dir: &Path) {
+    let gi = dir.join(".gitignore");
+    if std::fs::read_to_string(&gi).is_ok_and(|t| t == ignore_text(dir)) {
+        let _ = std::fs::remove_file(gi);
+    }
+}
+
+/// Подготовить папку к первой загрузке: git init и .gitignore (если их нет) и проверки
 pub fn prepare(dir: &Path) -> Result<Check, String> {
     // уже связана с GitHub — значит, прошлая загрузка оборвалась на отправке: её продолжаем, а не начинаем заново
     let st = status(dir);
     let old_history = st.has_commits && st.remote.is_none();
     if !dir.join(".git").exists() {
         git_ok(dir, &["init", "-b", "main"])?;
+    }
+    let gi = dir.join(".gitignore");
+    if !gi.exists() {
+        std::fs::write(&gi, ignore_text(dir)).map_err(|e| format!("Не удалось создать .gitignore: {e}"))?;
     }
     Ok(Check { old_history, ..check(dir, true)? })
 }
@@ -923,6 +969,41 @@ API_KEY = os.getenv("KEY")
         assert_eq!(repo_name("Верстак"), "verstak");
     }
 
+    /// Проект без .gitignore: ни чужие библиотеки, ни сборка, ни .env на GitHub уйти не должны
+    #[test]
+    fn first_upload_brings_its_own_gitignore() {
+        if git_exe().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("verstak_ignore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [
+            ("package.json", "{}"),
+            ("index.js", "x"),
+            (".env", "TOKEN=q7Lm2xPz9w"),
+            ("node_modules/a/index.js", "x"),
+            ("dist/app.js", "x"),
+            ("tools/bin/run.js", "x"),
+            ("myenv/pyvenv.cfg", "x"),
+        ] {
+            let p = dir.join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let names = || git_ok(&dir, &["ls-files"]).unwrap().lines().map(String::from).collect::<Vec<_>>();
+        let c = prepare(&dir).unwrap();
+        assert_eq!((names(), c.files, c.findings.len()), ([".gitignore", "index.js", "package.json", "tools/bin/run.js"].map(String::from).to_vec(), 4, 0));
+        // передумали — файла как не было, а поправленный человеком остаётся
+        let gi = dir.join(".gitignore");
+        drop_ignore(&dir);
+        assert!(!gi.exists());
+        prepare(&dir).unwrap();
+        std::fs::write(&gi, std::fs::read_to_string(&gi).unwrap() + "*.bak\n").unwrap();
+        drop_ignore(&dir);
+        assert!(gi.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn status_parse_and_publish_to_local_remote() {
         if git_exe().is_none() {
@@ -978,7 +1059,7 @@ API_KEY = os.getenv("KEY")
         git_ok(&p2, &["-c", "user.name=a", "-c", "user.email=a@b", "add", "-A"]).unwrap();
         git_ok(&p2, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "old2"]).unwrap();
         let c = prepare(&p2).unwrap();
-        assert!(c.old_history && c.files == 2 && c.findings.len() == 1, "{} файлов, {:?}", c.files, c.findings);
+        assert!(c.old_history && c.files == 3 && c.findings.len() == 1, "{} файлов, {:?}", c.files, c.findings);
         // загрузка сорвалась — прежняя история снова на месте; .gitignore не в UTF-8 остаётся как был
         let cp1251 = b"build/\n\xF1\xE1\xEE\xF0\xEA\xE0/".to_vec();
         std::fs::write(p2.join(".gitignore"), &cp1251).unwrap();

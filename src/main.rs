@@ -4,6 +4,7 @@
 mod actions;
 mod backup;
 mod app;
+mod code;
 mod config;
 mod convert;
 mod docx;
@@ -33,6 +34,7 @@ mod thumbs;
 mod update;
 mod usb_ui;
 mod watch;
+mod work;
 mod xlsx;
 
 /// Файл-флаг: второй запуск просит уже работающий Верстак показать панель

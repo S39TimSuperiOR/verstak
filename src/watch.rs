@@ -33,7 +33,7 @@ fn noise(rel: &Path) -> bool {
 pub fn notable(rel: &Path, own: bool) -> bool {
     let old = rel.components().any(|c| crate::project::old_dir(&c.as_os_str().to_string_lossy()));
     let kind = crate::project::file_kind(&rel.to_string_lossy());
-    !old && kind.is_some_and(|k| !matches!(k, "Фото" | "Прошивка") && (own || k != "Архив"))
+    !old && kind.is_some_and(|k| !crate::project::is_media(k) && k != "Прошивка" && (own || k != "Архив"))
 }
 
 /// Появилось в папке, а создано давно — значит, не новое, а перенесённое
@@ -100,7 +100,7 @@ pub fn start(root: &Path, wake: impl Fn() + Send + 'static) -> Option<Receiver<C
             let mut any = false;
             for (action, rel) in names {
                 // пустое имя — изменений так много, что Windows их не перечислила
-                if rel.as_os_str().is_empty() || !noise(&rel) {
+                if rel.as_os_str().is_empty() || !(noise(&rel) || crate::project::built(&root, &rel)) {
                     any = true;
                     let path = root.join(rel);
                     let came = action == FILE_ACTION_ADDED.0 || action == FILE_ACTION_RENAMED_NEW_NAME.0;

@@ -1,0 +1,56 @@
+name = "Arduino"
+description = "Скетч, схема подключения, документация на датчики"
+work = ["boards"]
+example = "Умный полив"
+ask = ["mcu"]
+
+dirs = [
+  "docs",
+  "datasheets",
+  "photos",
+]
+
+readme = '''
+# {{name}}
+
+| | |
+|---|---|
+| Клиент | {{client}} |
+| Контроллер | {{mcu}} |
+| Срок | {{deadline}} |
+| Создан | {{date}} |
+
+{{description}}
+
+## Подключение
+
+| Что | Куда |
+|---|---|
+| | |
+
+## Что где лежит
+
+- `{{slug}}/` — скетч (Arduino IDE требует папку с тем же именем)
+- `docs/` — схема подключения, заметки
+- `datasheets/` — документация на датчики и модули
+'''
+
+gitignore = '''
+build/
+secrets.h
+Thumbs.db
+desktop.ini
+'''
+
+[[files]]
+path = "{{slug}}/{{slug}}.ino"
+content = '''
+// {{name}}
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+}
+'''

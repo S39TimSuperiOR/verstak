@@ -212,11 +212,14 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// Текст, кроме исходников (их знает `code`)
 const TEXT_EXT: &[&str] = &[
-    "c", "h", "cpp", "hpp", "cc", "hh", "ino", "s", "asm", "ld", "py", "rs", "go", "js", "ts", "md", "txt", "csv", "json",
-    "yaml", "yml", "toml", "ini", "cfg", "conf", "cmake", "xml", "html", "css", "sh", "bat", "ps1", "kicad_sym", "log",
+    "ino", "ld", "md", "markdown", "rst", "txt", "csv", "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "cmake", "xml", "gradle", "properties", "graphql",
+    "proto", "tf", "kicad_sym", "log",
 ];
-const TEXT_NAMES: &[&str] = &["sdkconfig", "sdkconfig.defaults", "makefile", "cmakelists.txt", "kconfig", "kconfig.projbuild", "readme"];
+const TEXT_NAMES: &[&str] = &["sdkconfig", "sdkconfig.defaults", "makefile", "kconfig", "kconfig.projbuild", "readme", "dockerfile", "gemfile", "license"];
+/// Списки, которые ведут сами программы: в поиске по тексту они только мешают
+const SERVICE: &[&str] = &[crate::project::META_FILE, "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "packages.lock.json"];
 pub const MAX_FILE: u64 = 2 * 1024 * 1024;
 /// Word и таблицы — ищем внутри них тоже (они сжатые, поэтому лимит больше)
 const OFFICE_EXT: &[&str] = &["docx", "xlsx", "xlsm", "xls", "ods"];
@@ -229,35 +232,28 @@ pub fn is_office(name: &str) -> bool {
 
 pub fn is_text_file(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    if TEXT_NAMES.contains(&low.as_str()) {
-        return true;
-    }
-    low.rsplit_once('.').map(|(_, e)| TEXT_EXT.contains(&e)).unwrap_or(false)
+    TEXT_NAMES.contains(&low.as_str()) || crate::code::language(&low).is_some() || low.rsplit_once('.').is_some_and(|(_, e)| TEXT_EXT.contains(&e))
 }
 
-/// Все текстовые файлы проекта (до 6 уровней, не больше `cap`): сначала верхние папки, «старое» — в конце.
+/// Все текстовые файлы проекта (до 10 уровней, не больше `cap`): сначала верхние папки, «старое» — в конце.
 /// Иначе документация скачанного SDK займёт все места раньше своей же прошивки. `deep` — вместе с вложенными папками
 pub fn text_files(root: &Path, cap: usize, deep: bool) -> Vec<(PathBuf, Stamp)> {
     let mut out = Vec::new();
     let mut todo = VecDeque::from([(root.to_path_buf(), 0usize)]);
     let mut old: VecDeque<(PathBuf, usize)> = VecDeque::new();
     while let Some((d, depth)) = todo.pop_front().or_else(|| old.pop_front()) {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
+        let Some(l) = crate::project::Listing::read(&d) else { continue };
+        for f in l.files {
             if out.len() >= cap {
                 return out;
             }
-            let name = e.file_name().to_string_lossy().to_string();
-            let Ok(md) = e.metadata() else { continue };
-            if md.is_dir() {
-                if deep && depth < 6 && !crate::project::skip_dir(&name) {
-                    if crate::project::old_dir(&name) { &mut old } else { &mut todo }.push_back((e.path(), depth + 1));
-                }
-            } else if crate::safe::online_only(&md) {
-                // читать — значит скачать; файл найдётся по имени, а по содержимому — когда окажется на диске
-            } else if (is_text_file(&name) && md.len() <= MAX_FILE) || (is_office(&name) && md.len() <= MAX_OFFICE) {
-                out.push((e.path(), Stamp { at: md.modified().ok(), size: md.len() }));
+            // файл только в облаке: читать — значит скачать. Он найдётся по имени, а по содержимому — когда окажется на диске
+            if !f.cloud && !SERVICE.contains(&f.name.as_str()) && ((is_text_file(&f.name) && f.size <= MAX_FILE) || (is_office(&f.name) && f.size <= MAX_OFFICE)) {
+                out.push((f.path, Stamp { at: f.modified, size: f.size }));
             }
+        }
+        for (name, path) in l.dirs.into_iter().filter(|_| deep && depth < 10) {
+            if crate::project::old_dir(&name) { &mut old } else { &mut todo }.push_back((path, depth + 1));
         }
     }
     out
@@ -284,16 +280,26 @@ fn floor_char(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// Кусок текста с найденным словом. Начинается рядом с ним: панель узкая, и длинное начало вытеснило бы само слово за край
 fn snippet(doc: &Doc, pos: usize, len: usize) -> String {
     // если перевод в нижний регистр не поменял длину — берём оригинальный текст (с заглавными)
     let src = if doc.text.len() == doc.lower.len() { &doc.text } else { &doc.lower };
-    let a = floor_char(src, pos.saturating_sub(50));
-    let b = floor_char(src, pos + len + 70);
+    let pos = floor_char(src, pos);
+    let line = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line = pos - src[line..pos].trim_start().len(); // без отступа
+    // до начала строки далеко — начинаем с ближайшего целого слова
+    let far = src[line..pos].char_indices().rev().nth(24).map(|(i, _)| line + i);
+    let a = far.map_or(line, |a| src[a..pos].char_indices().find(|(_, c)| c.is_whitespace()).map_or(a, |(i, c)| a + i + c.len_utf8()));
+    let end = floor_char(src, pos + len + 100);
+    // исходник и таблица — одной строкой, а в обычном тексте мысль продолжается на следующей
+    let ext = doc.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let prose = doc.page.is_some() || matches!(ext.as_str(), "md" | "markdown" | "rst" | "txt" | "docx");
+    let b = src[pos..end].find('\n').filter(|_| !prose).map_or(end, |i| pos + i);
     let mut s: String = src[a..b].split_whitespace().collect::<Vec<_>>().join(" ");
-    if a > 0 {
+    if far.is_some() {
         s.insert(0, '…');
     }
-    if b < src.len() {
+    if b == end && end < src.len() {
         s.push('…');
     }
     s
@@ -342,6 +348,23 @@ mod tests {
         assert!(search(&docs, "stm32", 10, |_| true).is_empty());
     }
 
+    /// В узкой панели видны первые слова куска: там и должно быть найденное, а не то, что стояло до него
+    #[test]
+    fn found_word_is_at_the_start_of_the_snippet() {
+        let one = |file: &str, text: &str, q: &str| {
+            let h = search(&[Doc::new(file.into(), "p".into(), None, text.into())], q, 5, |_| true);
+            h[0].snippet.clone()
+        };
+        let code = "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\ndef total_price(items):\n    \"\"\"Сумма корзины со скидкой\"\"\"\n    return 0\n";
+        assert_eq!(one("cart.py", code, "total_price"), "def total_price(items):", "исходник — своей строкой");
+        assert_eq!(one("cart.py", code, "скидкой"), "\"\"\"Сумма корзины со скидкой\"\"\"", "отступ не считается");
+        let long = "Договор поставки заключён между сторонами, и цена товара указана в приложении.\nСрок — месяц.";
+        assert_eq!(one("dogovor.txt", long, "цена"), "…между сторонами, и цена товара указана в приложении. Срок — месяц.", "с целого слова и дальше, чем одна строка");
+        let packed = "x=1;".repeat(400) + "needle" + &"y=2;".repeat(400);
+        let s = one("bundle.js", &packed, "needle");
+        assert!(s.starts_with('…') && s.ends_with('…') && s.find("needle").unwrap() < 40 && s.len() < 160, "сжатый файл в одну строку: {s}");
+    }
+
     /// Файлы, которые лежат только в облаке, поиск не читает: иначе OneDrive скачал бы их все
     #[cfg(windows)]
     #[test]
@@ -384,6 +407,8 @@ mod tests {
             put(&format!("dev/a_sdk/include/deep/h{i}.h"), "vendor");
         }
         put("dev/sdkconfig", "x");
+        put("dev/package-lock.json", "{\"react\": 1}");
+        put("dev/.verstak.toml", "name = \"dev\"");
         let main = put("dev/src/main.c", "void lora_init() {}");
         // предел меньше, чем заголовков SDK: своё должно попасть в индекс всё равно
         assert!(text_files(&root.join("dev"), 20, true).iter().any(|f| f.0 == main));
@@ -397,7 +422,7 @@ mod tests {
             }
         };
         run(&mut ix);
-        assert_eq!(ix.docs.len(), 62);
+        assert_eq!(ix.docs.len(), 62, "служебные списки не читаем");
         let gen = ix.gen;
         run(&mut ix);
         assert_eq!(ix.gen, gen, "ничего не менялось — ничего не перечитали");

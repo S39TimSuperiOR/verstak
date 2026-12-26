@@ -1,6 +1,7 @@
 //! Полка: временное место для файлов (ссылки на файлы, сами файлы не копируются),
 //! буфер обмена с историей и сниппеты.
 
+use crate::work::{Work, Works};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -61,16 +62,18 @@ impl Shelf {
 pub fn target_dir(project: &Path, file: &Path) -> PathBuf {
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let words: &[&str] = match crate::project::file_kind(&name) {
-        Some("PDF") => &["datasheets", "даташиты", "docs", "документы", "документация"],
-        Some("Фото") => &["photos", "фото", "images", "картинки", "docs"],
+        Some("PDF") => &["datasheets", "даташиты", "источники", "литература", "docs", "документы", "документация", "материалы"],
+        Some("Фото") => &["photos", "фото", "images", "картинки", "рисунки", "материалы", "docs"],
         Some("3D") => &["3d", "models", "модели", "cad", "hardware"],
         Some("G-code") => &["gcode", "print", "печать", "печати", "export"],
         Some("DWG") => &["drawings", "чертежи", "cad", "docs"],
         Some("Gerber") => &["gerber", "releases", "hardware"],
-        Some("Docs") => &["docs", "документы", "документация", "bom"],
-        Some("Макет") => &["design", "docs"],
+        Some("Docs") => &["docs", "документы", "документация", "материалы", "bom"],
+        Some("Макет") => &["design", "исходники", "docs"],
+        Some("Видео") => &["видео", "video", "videos", "footage", "исходники", "материалы"],
+        Some("Звук") => &["звук", "музыка", "audio", "music", "sounds", "материалы"],
         Some("Прошивка") => &["releases", "firmware", "прошивка", "прошивки"],
-        _ => &["docs", "документы"],
+        _ => &["docs", "документы", "материалы"],
     };
     let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(project)
         .into_iter()
@@ -78,7 +81,7 @@ pub fn target_dir(project: &Path, file: &Path) -> PathBuf {
         .flatten()
         .filter(|e| e.path().is_dir())
         .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-        .filter(|(n, _)| crate::project::part_dir(n) || n.to_lowercase() == "print_design")
+        .filter(|(n, _)| crate::project::part_dir(n) || crate::project::stage_dir(n) || n.to_lowercase() == "print_design")
         .map(|(n, p)| (crate::search::norm(&n), p))
         .collect();
     dirs.sort_by_key(|(n, _)| n.len()); // «docs» раньше, чем «docs export»
@@ -141,19 +144,32 @@ fn snippets(all: &[(&str, &str)]) -> Snippets {
 }
 
 impl Default for Snippets {
-    /// Примеры для нового человека: по ним понятно, что сюда складывать
     fn default() -> Self {
-        snippets(&[
-            (";почта", "имя@example.com"),
-            (";заказ", "Здравствуйте! Подскажите, пожалуйста, срок и стоимость изготовления. Файлы во вложении."),
-            (";печать", "PETG, слой 0.2 мм, заполнение 30 %, без поддержек"),
-            (";git", "git add -A && git commit -m \"\""),
-            (";idf", "idf.py build flash monitor"),
-        ])
+        Self::examples(Works::default())
     }
 }
 
 impl Snippets {
+    /// Примеры для нового человека: по ним понятно, что сюда складывать
+    fn examples(works: Works) -> Self {
+        const ALL: &[(Option<Work>, &str, &str)] = &[
+            (None, ";почта", "имя@example.com"),
+            (Some(Work::Code), ";git", "git add -A && git commit -m \"\""),
+            (Some(Work::Models), ";печать", "PETG, слой 0.2 мм, заполнение 30 %, без поддержек"),
+            (Some(Work::Boards), ";прошить", "pio run -t upload -t monitor"),
+            (Some(Work::Docs), ";отчёт", "Здравствуйте! Отправляю отчёт, файл во вложении."),
+            (Some(Work::Design), ";макет", "Здравствуйте! Макет готов: PDF для печати и исходник во вложении."),
+            (Some(Work::Orders), ";готово", "Здравствуйте! Заказ готов, файлы во вложении. Если что-то поправить — напишите."),
+        ];
+        let own: Vec<(&str, &str)> = ALL.iter().filter(|(w, _, _)| w.is_none_or(|w| works.on(w))).map(|(_, k, t)| (*k, *t)).collect();
+        snippets(&own)
+    }
+    /// Своих заготовок ещё нет — примеры показываем подходящие
+    pub fn suit(&mut self, works: Works) {
+        if !app_file("snippets.toml").exists() {
+            *self = Self::examples(works);
+        }
+    }
     pub fn load() -> Self {
         if app_file("snippets.toml").exists() {
             load_toml("snippets.toml")
@@ -270,6 +286,23 @@ mod tests {
         assert_eq!(to("a.docx"), "docs export");
         assert_eq!(to("a.pdf"), "docs export");
         assert_eq!(target_dir(&root, Path::new("a.gbr")), root, "подходящей папки нет — в корень");
+        // папки наших шаблонов: учебная работа, макет, документы
+        for (dirs, file, want) in [
+            (["Источники", "Рисунки", "Сдано"], "статья.pdf", "Источники"),
+            (["Источники", "Рисунки", "Сдано"], "схема.png", "Рисунки"),
+            (["Исходники", "Картинки", "Готово"], "лого.cdr", "Исходники"),
+            (["Исходники", "Картинки", "Готово"], "фото.jpg", "Картинки"),
+            (["Материалы", "Черновики", "Готово"], "таблица.xlsx", "Материалы"),
+            (["src", "tests", "docs"], "тз.pdf", "docs"),
+            (["Исходники", "Музыка", "Готово"], "кадр.mp4", "Исходники"),
+            (["Исходники", "Музыка", "Готово"], "тема.mp3", "Музыка"),
+        ] {
+            let p = root.join(format!("{want} {file}"));
+            for d in dirs {
+                std::fs::create_dir_all(p.join(d)).unwrap();
+            }
+            assert_eq!(target_dir(&p, Path::new(file)), p.join(want), "{file}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
