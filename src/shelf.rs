@@ -12,11 +12,9 @@ fn load_toml<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
     std::fs::read_to_string(app_file(name)).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn save_toml<T: Serialize>(name: &str, v: &T) {
+fn save_toml<T: Serialize + serde::de::DeserializeOwned>(name: &str, v: &T) {
     let _ = std::fs::create_dir_all(crate::config::app_dir());
-    if let Ok(s) = toml::to_string_pretty(v) {
-        let _ = std::fs::write(app_file(name), s);
-    }
+    let _ = crate::safe::save_toml(&app_file(name), v, "");
 }
 
 // ------------------------------------------------------------------ полка
@@ -58,24 +56,34 @@ impl Shelf {
     }
 }
 
-/// Куда внутри проекта положить файл такого типа (первая существующая папка, иначе корень проекта)
+/// Куда внутри проекта положить файл такого типа (первая подходящая папка, иначе корень проекта).
+/// Папка подходит по слову в названии: «photos», «Фото», «03_Фото платы»
 pub fn target_dir(project: &Path, file: &Path) -> PathBuf {
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let candidates: &[&str] = match crate::project::file_kind(&name) {
-        Some("PDF") => &["datasheets", "docs"],
-        Some("Фото") => &["photos", "images", "docs"],
-        Some("3D") => &["3d", "models", "cad", "hardware"],
+    let words: &[&str] = match crate::project::file_kind(&name) {
+        Some("PDF") => &["datasheets", "даташиты", "docs", "документы", "документация"],
+        Some("Фото") => &["photos", "фото", "images", "картинки", "docs"],
+        Some("3D") => &["3d", "models", "модели", "cad", "hardware"],
+        Some("G-code") => &["gcode", "print", "печать", "печати", "export"],
+        Some("DWG") => &["drawings", "чертежи", "cad", "docs"],
         Some("Gerber") => &["gerber", "releases", "hardware"],
-        Some("Docs") => &["docs", "BOM"],
-        Some("Corel") => &["design", "print_design", "docs"],
-        Some("Прошивка") => &["releases", "firmware"],
-        _ => &["docs"],
+        Some("Docs") => &["docs", "документы", "документация", "bom"],
+        Some("Макет") => &["design", "docs"],
+        Some("Прошивка") => &["releases", "firmware", "прошивка", "прошивки"],
+        _ => &["docs", "документы"],
     };
-    candidates
-        .iter()
-        .map(|c| project.join(c))
-        .find(|p| p.is_dir())
-        .unwrap_or_else(|| project.to_path_buf())
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(project)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .filter(|(n, _)| crate::project::part_dir(n) || n.to_lowercase() == "print_design")
+        .map(|(n, p)| (crate::search::norm(&n), p))
+        .collect();
+    dirs.sort_by_key(|(n, _)| n.len()); // «docs» раньше, чем «docs export»
+    let fits = |w: &&str| dirs.iter().find(|(n, _)| n.split(' ').any(|x| x == *w)).map(|d| d.1.clone());
+    words.iter().find_map(|w| fits(&w)).unwrap_or_else(|| project.to_path_buf())
 }
 
 /// Свободное имя в папке: «файл.pdf», «файл (2).pdf», …
@@ -128,18 +136,20 @@ pub struct Snippets {
     pub items: Vec<Snippet>,
 }
 
+fn snippets(all: &[(&str, &str)]) -> Snippets {
+    Snippets { items: all.iter().map(|(k, t)| Snippet { key: k.to_string(), text: t.to_string() }).collect() }
+}
+
 impl Default for Snippets {
+    /// Примеры для нового человека: по ним понятно, что сюда складывать
     fn default() -> Self {
-        let s = |k: &str, t: &str| Snippet { key: k.into(), text: t.into() };
-        Self {
-            items: vec![
-                s(";flash", "idf.py -p COM5 flash monitor"),
-                s(";build", "idf.py build"),
-                s(";clean", "idf.py fullclean"),
-                s(";menu", "idf.py menuconfig"),
-                s(";at", "AT+GMR"),
-            ],
-        }
+        snippets(&[
+            (";почта", "имя@example.com"),
+            (";заказ", "Здравствуйте! Подскажите, пожалуйста, срок и стоимость изготовления. Файлы во вложении."),
+            (";печать", "PETG, слой 0.2 мм, заполнение 30 %, без поддержек"),
+            (";git", "git add -A && git commit -m \"\""),
+            (";idf", "idf.py build flash monitor"),
+        ])
     }
 }
 
@@ -153,6 +163,19 @@ impl Snippets {
     }
     pub fn save(&self) {
         save_toml("snippets.toml", self);
+    }
+    /// Раньше примеры были другими, и ими могли пользоваться, ничего не меняя: тогда в файле их нет. Записываем
+    pub fn keep_first() {
+        if !app_file("snippets.toml").exists() {
+            snippets(&[
+                (";flash", "idf.py -p COM5 flash monitor"),
+                (";build", "idf.py build"),
+                (";clean", "idf.py fullclean"),
+                (";menu", "idf.py menuconfig"),
+                (";at", "AT+GMR"),
+            ])
+            .save();
+        }
     }
 }
 
@@ -232,6 +255,21 @@ mod tests {
         // нет папки docs — в корень проекта
         let (p, _) = put_into_project(&dl.join("notes.xyz"), &proj, false).unwrap();
         assert_eq!(p, proj.join("notes.xyz"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn folders_may_have_any_names() {
+        let root = tmp("names");
+        for d in ["01_Фото", "3D модели", "Документы", "docs export", "Фото робота", "bom"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let to = |f: &str| target_dir(&root, Path::new(f)).file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(to("a.jpg"), "01_Фото", "«Фото робота» — уже не просто полка");
+        assert_eq!(to("a.stl"), "3D модели");
+        assert_eq!(to("a.docx"), "docs export");
+        assert_eq!(to("a.pdf"), "docs export");
+        assert_eq!(target_dir(&root, Path::new("a.gbr")), root, "подходящей папки нет — в корень");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

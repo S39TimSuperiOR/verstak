@@ -93,8 +93,24 @@ impl Default for Usb {
     }
 }
 
+fn files(n: usize) -> String {
+    theme::plural(n, "файл", "файла", "файлов")
+}
+
 fn note(ui: &mut egui::Ui, t: &str, c: egui::Color32) {
-    ui.label(egui::RichText::new(t).small().color(c));
+    ui.add(egui::Label::new(egui::RichText::new(t).small().color(c)).wrap());
+}
+
+/// Галочка с пояснением: длинный текст рядом с галочкой не помещается в узкую панель
+fn check(ui: &mut egui::Ui, on: &mut bool, text: &str, help: &str) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.checkbox(on, text);
+        if !help.is_empty() {
+            egui::Frame::new().inner_margin(egui::Margin { left: 20, ..Default::default() }).show(ui, |ui| note(ui, help, theme::text_2()));
+        }
+    });
 }
 
 impl Usb {
@@ -123,6 +139,25 @@ impl Usb {
         self.open = true;
         self.mode = if restore { Mode::Restore } else { Mode::Backup };
         self.last_drive_scan = None;
+        self.forget_plan();
+    }
+
+    /// Закрыть окно (крестиком или Esc): работа, если идёт, продолжается, а пароль из полей стираем
+    pub fn close(&mut self) {
+        self.open = false;
+        self.pass1.clear();
+        self.pass2.clear();
+        self.err = None;
+        self.forget_plan();
+    }
+
+    /// Список файлов считаем заново при каждом открытии окна: по старому списку новые файлы не попали бы в архив
+    fn forget_plan(&mut self) {
+        if let Some((_, cancel)) = self.plan_rx.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.plan = None;
+        self.plan_key.clear();
     }
 
     fn sources(&self, projects_root: &Path) -> Vec<Source> {
@@ -180,55 +215,39 @@ impl Usb {
             self.refresh_drives(projects_root);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() { 150 } else { 1000 }));
-        let mut open = true;
-        let width = (ctx.content_rect().width() - 60.0).clamp(300.0, 520.0);
-        egui::Window::new("Флешка: выгрузить или загрузить проекты")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(width)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_max_width(width);
-                if let Some(m) = self.job_ui(ui) {
-                    msg = Some(m);
-                    return;
+        let open = theme::dialog(ctx, "Флешка", 520.0, None, |ui| {
+            if let Some(m) = self.job_ui(ui) {
+                msg = Some(m);
+                return;
+            }
+            if self.job.is_some() {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::chip(ui, "Выгрузить на флешку", self.mode == Mode::Backup).clicked() {
+                    self.mode = Mode::Backup;
                 }
-                if self.job.is_some() {
-                    return;
-                }
-                ui.horizontal(|ui| {
-                    if theme::chip(ui, "Выгрузить на флешку", self.mode == Mode::Backup).clicked() {
-                        self.mode = Mode::Backup;
-                    }
-                    if theme::chip(ui, "Загрузить с флешки", self.mode == Mode::Restore).clicked() && self.mode != Mode::Restore {
-                        self.mode = Mode::Restore;
-                        self.last_drive_scan = None;
-                    }
-                });
-                ui.add_space(6.0);
-                match self.mode {
-                    Mode::Backup => self.backup_ui(ui, projects_root),
-                    Mode::Restore => self.restore_ui(ui, projects_root),
+                if theme::chip(ui, "Загрузить с флешки", self.mode == Mode::Restore).clicked() && self.mode != Mode::Restore {
+                    self.mode = Mode::Restore;
+                    self.last_drive_scan = None;
                 }
             });
-        if !open {
-            // окно закрыли — работа (если идёт) продолжается, пароль из полей стираем
-            self.open = false;
-            self.pass1.clear();
-            self.pass2.clear();
-            if let Some((_, c)) = &self.plan_rx {
-                c.store(true, Ordering::Relaxed);
+            ui.add_space(6.0);
+            match self.mode {
+                Mode::Backup => self.backup_ui(ui, projects_root),
+                Mode::Restore => self.restore_ui(ui, projects_root),
             }
-            self.plan_rx = None;
+        });
+        if !open {
+            self.close();
         }
         msg
     }
 
     fn drives_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Куда").strong());
+        theme::section(ui, "Куда");
         if self.drives.is_empty() {
-            note(ui, "Вставь флешку или внешний диск — он появится здесь сам", theme::ORANGE);
+            note(ui, "Вставь флешку или внешний диск — он появится здесь сам", theme::orange());
         }
         for d in self.drives.clone() {
             let sel = self.drive.as_ref() == Some(&d.mount);
@@ -239,16 +258,18 @@ impl Usb {
     }
 
     fn password_ui(&mut self, ui: &mut egui::Ui, confirm: bool) {
+        let hint = if confirm { "Пароль, от 8 символов" } else { "Пароль" };
         ui.horizontal(|ui| {
-            ui.label("Пароль");
-            let hint = if confirm { "от 8 символов" } else { "" };
-            ui.add(egui::TextEdit::singleline(&mut self.pass1).password(!self.show_pass).desired_width(220.0).hint_text(hint));
+            let show = theme::button_width(ui, "показать") + 24.0;
+            let w = (ui.available_width() - show).clamp(120.0, 260.0);
+            ui.add(egui::TextEdit::singleline(&mut self.pass1).password(!self.show_pass).desired_width(w).hint_text(hint));
             ui.checkbox(&mut self.show_pass, "показать");
         });
         if confirm {
             ui.horizontal(|ui| {
-                ui.label("Ещё раз");
-                ui.add(egui::TextEdit::singleline(&mut self.pass2).password(!self.show_pass).desired_width(220.0));
+                let show = theme::button_width(ui, "показать") + 24.0;
+                let w = (ui.available_width() - show).clamp(120.0, 260.0);
+                ui.add(egui::TextEdit::singleline(&mut self.pass2).password(!self.show_pass).desired_width(w).hint_text("Ещё раз"));
             });
         }
     }
@@ -256,17 +277,20 @@ impl Usb {
     fn backup_ui(&mut self, ui: &mut egui::Ui, projects_root: &Path) {
         self.drives_ui(ui);
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Что").strong());
+        theme::section(ui, "Что");
         let sizes: std::collections::HashMap<String, (usize, u64)> = self.plan.as_ref().map(|p| p.per_source.iter().map(|(k, n, b)| (k.clone(), (*n, *b))).collect()).unwrap_or_default();
-        let sz = |k: &str| sizes.get(k).map(|(n, b)| format!("  ·  {n} файлов, {}", backup::human(*b))).unwrap_or_default();
-        ui.checkbox(&mut self.projects, format!("Проекты — {}{}", projects_root.display(), sz("Projects")));
-        ui.checkbox(&mut self.settings, format!("Настройки, шаблоны, сниппеты Верстака{}", sz("Verstak")));
-        let exists = |d: Option<PathBuf>| d.is_some_and(|p| p.is_dir());
-        ui.add_enabled(exists(dirs::desktop_dir()), egui::Checkbox::new(&mut self.desktop, format!("Рабочий стол{}", sz("Desktop"))));
-        ui.add_enabled(exists(dirs::document_dir()), egui::Checkbox::new(&mut self.documents, format!("Документы{}", sz("Documents"))));
-        ui.add_enabled(exists(dirs::download_dir()), egui::Checkbox::new(&mut self.downloads, format!("Загрузки (обычно там установщики — по умолчанию выключено){}", sz("Downloads"))));
-        ui.checkbox(&mut self.skip_build, "Без папок сборки: target, build, .pio, node_modules… — они пересоздаются");
-        ui.checkbox(&mut self.verify, "Проверить после записи (прочитать всё с флешки ещё раз — дольше, зато надёжно)");
+        let sz = |k: &str| sizes.get(k).map(|(n, b)| format!("  ·  {}, {}", files(*n), backup::human(*b))).unwrap_or_default();
+        check(ui, &mut self.projects, &format!("Проекты{}", sz("Projects")), &projects_root.display().to_string());
+        check(ui, &mut self.settings, &format!("Настройки Верстака{}", sz("Verstak")), "И шаблоны проектов, и заготовки");
+        let mut folder = |on: &mut bool, dir: Option<PathBuf>, key: &str, help: &str| {
+            ui.add_enabled_ui(dir.is_some_and(|p| p.is_dir()), |ui| check(ui, on, &format!("{}{}", Self::label(key), sz(key)), help));
+        };
+        folder(&mut self.desktop, dirs::desktop_dir(), "Desktop", "");
+        folder(&mut self.documents, dirs::document_dir(), "Documents", "");
+        folder(&mut self.downloads, dirs::download_dir(), "Downloads", "Обычно там установщики — по умолчанию выключено");
+        ui.add_space(6.0);
+        check(ui, &mut self.skip_build, "Без папок сборки", "target, build, .pio, node_modules… — они пересоздаются");
+        check(ui, &mut self.verify, "Проверить после записи", "Прочитать всё с флешки ещё раз: дольше, зато надёжно");
 
         // пересчёт размера в фоне, когда поменялся выбор
         let sources = self.sources(projects_root);
@@ -304,22 +328,29 @@ impl Usb {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    note(ui, "Считаю файлы…", theme::TEXT_2);
+                    note(ui, "Считаю файлы…", theme::text_2());
                 });
             }
             Some(p) => {
-                let mut line = format!("Всего: {} файлов, {}", p.entries.len(), backup::human(p.bytes));
-                if p.skipped_build_dirs > 0 {
-                    line += &format!(" · пропущено папок сборки: {}", p.skipped_build_dirs);
+                let mut line = format!("Всего: {}, {}", files(p.files), backup::human(p.bytes));
+                if !p.skipped.is_empty() {
+                    line += &format!(" · пропущено папок сборки: {}", p.skipped.len());
                 }
-                ui.label(egui::RichText::new(line).strong());
+                let total = ui.label(egui::RichText::new(line).strong());
+                if !p.skipped.is_empty() {
+                    let mut list: Vec<String> = p.skipped.iter().take(25).map(|d| d.strip_prefix(projects_root).unwrap_or(d).display().to_string()).collect();
+                    if p.skipped.len() > list.len() {
+                        list.push(format!("… и ещё {}", p.skipped.len() - list.len()));
+                    }
+                    total.on_hover_text(format!("Не копирую:\n{}", list.join("\n")));
+                }
                 if let Some(d) = &drive {
                     if p.bytes > d.free {
-                        note(ui, &format!("На флешке свободно {} — может не поместиться (сжатие обычно экономит 10–50%)", backup::human(d.free)), theme::ORANGE);
+                        note(ui, &format!("На флешке свободно {} — может не поместиться (сжатие обычно экономит 10–50%)", backup::human(d.free)), theme::orange());
                     }
                     if d.fat32() && !p.huge.is_empty() {
                         let list: Vec<String> = p.huge.iter().take(3).map(|(f, s)| format!("{} ({})", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), backup::human(*s))).collect();
-                        note(ui, &format!("Флешка в FAT32, а файлы больше 4 ГБ на неё не запишутся: {}. Отформатируй флешку в exFAT или убери такие файлы из проектов", list.join(", ")), theme::ORANGE);
+                        note(ui, &format!("Флешка в FAT32, а файлы больше 4 ГБ на неё не запишутся: {}. Отформатируй флешку в exFAT или убери такие файлы из проектов", list.join(", ")), theme::orange());
                     }
                 }
             }
@@ -329,37 +360,35 @@ impl Usb {
         let pass_err = if locked {
             // пароль Верстака уже задан: вводим его один раз, им же шифруется архив
             self.password_ui(ui, false);
-            note(ui, "Пароль Верстака (Настройки → Данные). Им же шифруется архив — он понадобится, чтобы загрузить проекты с флешки. Забудешь — файлы с флешки не достать никак. Шифрование AES-256; имена файлов видны, содержимое — нет", theme::TEXT_2);
+            note(ui, "Пароль Верстака (Настройки → Данные). Им же шифруется архив — он понадобится, чтобы загрузить проекты с флешки. Забудешь — файлы с флешки не достать никак. Шифрование AES-256; имена файлов видны, содержимое — нет", theme::text_2());
+            if !backup::latin(&self.pass1) {
+                note(ui, "Русские буквы в пароле: такую копию откроет только Верстак, 7-Zip — нет. Надёжнее сменить пароль на латиницу", theme::orange());
+            }
             self.pass1.is_empty().then(String::new)
         } else {
             self.password_ui(ui, true);
-            let e = if self.pass1.chars().count() < backup::MIN_PASSWORD {
-                Some(format!("Пароль — не короче {} символов", backup::MIN_PASSWORD))
-            } else if self.pass1 != self.pass2 {
-                Some("Пароли не совпадают".to_string())
-            } else {
-                None
-            };
+            let differ = || (self.pass1 != self.pass2).then(|| "Пароли не совпадают".to_string());
+            let e = backup::password_problem(&self.pass1).or_else(differ);
             if let Some(e) = &e {
                 if !self.pass1.is_empty() {
-                    note(ui, e, theme::ORANGE);
+                    note(ui, e, theme::orange());
                 }
             }
             ui.checkbox(&mut self.remember, "Сделать паролем Верстака — без него никто не выгрузит проекты");
-            note(ui, "Сам пароль нигде не сохраняется. Забудешь его — файлы с флешки не достать никак. Шифрование AES-256; имена файлов видны, содержимое — нет", theme::TEXT_2);
+            note(ui, "Сам пароль нигде не сохраняется. Забудешь его — файлы с флешки не достать никак. Шифрование AES-256; имена файлов видны, содержимое — нет", theme::text_2());
             e
         };
         if let Some(e) = &self.err {
-            note(ui, e, theme::RED);
+            note(ui, e, theme::red());
             if !self.pass1.is_empty() {
                 self.err = None; // начали вводить заново — убираем ошибку
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         let fat32_block = drive.as_ref().is_some_and(|d| d.fat32()) && self.plan.as_ref().is_some_and(|p| !p.huge.is_empty());
         let ready = drive.is_some() && self.plan.as_ref().is_some_and(|p| !p.entries.is_empty()) && pass_err.is_none() && !fat32_block;
         ui.horizontal(|ui| {
-            if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Выгрузить").strong())).clicked() {
+            if ui.add_enabled_ui(ready, |ui| theme::primary_button(ui, "Выгрузить")).inner.clicked() {
                 self.err = None;
                 if locked && !crate::lock::check(&self.lock, &self.pass1) {
                     self.pass1.clear();
@@ -372,7 +401,7 @@ impl Usb {
                         Err(e) => self.err = Some(e),
                     }
                 }
-                if let (Some(d), Some(p)) = (drive.clone(), self.plan.clone()) {
+                if let Some(d) = drive.clone() {
                     let prog: Shared = Default::default();
                     let cancel = Arc::new(AtomicBool::new(false));
                     let (pr, c) = (prog.clone(), cancel.clone());
@@ -380,25 +409,30 @@ impl Usb {
                     self.pass2.clear();
                     let verify = self.verify;
                     let srcs = self.sources(projects_root);
-                    std::thread::spawn(move || backup::run_backup(p, srcs, d.mount, pass, verify, pr, c));
+                    let skip = self.skip_build;
+                    if let Ok(mut p) = prog.lock() {
+                        p.phase = "Считаю файлы".into();
+                    }
+                    // список — заново: пока вводили пароль, файлы могли появиться
+                    std::thread::spawn(move || backup::run_backup(backup::plan(&srcs, skip, &c), srcs, d.mount, pass, verify, pr, c));
                     self.job = Some(Job { prog, cancel, start: Instant::now(), restore: false });
                 }
             }
             if let Some(d) = &drive {
-                note(ui, &format!("в папку {}…", d.mount.join(backup::PREFIX).display()), theme::TEXT_2);
+                note(ui, &format!("в папку {}…", d.mount.join(backup::PREFIX).display()), theme::text_2());
             }
         });
     }
 
     fn restore_ui(&mut self, ui: &mut egui::Ui, projects_root: &Path) {
-        ui.label(egui::RichText::new("Копии на подключённых флешках").strong());
+        theme::section(ui, "Копии на подключённых флешках");
         if self.found.is_empty() {
-            note(ui, "Не нашёл копий Верстака. Вставь флешку с папкой Verstak-backup_… — она появится здесь сама", theme::ORANGE);
+            note(ui, "Не нашёл копий Верстака. Вставь флешку с папкой Verstak-backup_… — она появится здесь сама", theme::orange());
             return;
         }
         let mut changed = false;
         for (i, f) in self.found.iter().enumerate() {
-            let mut t = format!("{} · {} · {} файлов, {}", f.dir.display(), f.man.created, f.man.files, backup::human(f.man.bytes));
+            let mut t = format!("{} · {} · {}, {}", f.dir.display(), f.man.created, files(f.man.files), backup::human(f.man.bytes));
             if !f.man.computer.is_empty() {
                 t += &format!(" · с {}", f.man.computer);
             }
@@ -412,7 +446,7 @@ impl Usb {
         }
         let Some(f) = self.found.get(self.found_sel).cloned() else { return };
         if !f.man.complete {
-            note(ui, "Эта копия не была дописана до конца (отмена или ошибка) — загрузится только то, что успело записаться", theme::ORANGE);
+            note(ui, "Эта копия не была дописана до конца (отмена или ошибка) — загрузится только то, что успело записаться", theme::orange());
         }
         // куда что загружать
         let keys: Vec<String> = {
@@ -425,16 +459,16 @@ impl Usb {
             self.restore_keys = keys.iter().filter_map(|k| t.iter().find(|(tk, _)| tk == k).map(|(_, p)| (k.clone(), p.clone(), true))).collect();
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Что и куда").strong());
+        theme::section(ui, "Что и куда");
         for (k, p, on) in self.restore_keys.iter_mut() {
             ui.checkbox(on, format!("{} → {}", Self::label(k), p.display()));
         }
-        note(ui, "Файлы не перезаписываются: одинаковые пропускаются, отличающиеся кладутся рядом как «имя (из копии)». Исключение — настройки Верстака: они заменяются, а текущие уходят в резервные копии.", theme::TEXT_2);
+        note(ui, "Файлы не перезаписываются: одинаковые пропускаются, отличающиеся кладутся рядом как «имя (из копии)». Исключение — настройки Верстака: они заменяются, а текущие уходят в резервные копии.", theme::text_2());
         ui.add_space(6.0);
         self.password_ui(ui, false);
         ui.add_space(8.0);
         let ready = self.pass1.chars().count() >= 1 && self.restore_keys.iter().any(|x| x.2);
-        if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Загрузить").strong())).clicked() {
+        if ui.add_enabled_ui(ready, |ui| theme::primary_button(ui, "Загрузить")).inner.clicked() {
             match backup::check_password(&f, &self.pass1) {
                 Err(e) => {
                     self.pass1.clear();
@@ -453,7 +487,7 @@ impl Usb {
             }
         }
         if let Some(e) = &self.err {
-            note(ui, e, theme::RED);
+            note(ui, e, theme::red());
             if !self.pass1.is_empty() {
                 self.err = None;
             }
@@ -483,16 +517,16 @@ impl Usb {
                     backup::human(speed as u64),
                     if eta >= 60 { format!("{} мин", eta / 60 + 1) } else { format!("{eta} с") }
                 ),
-                theme::TEXT_2,
+                theme::text_2(),
             );
             let cur: String = p.current.chars().rev().take(70).collect::<Vec<_>>().into_iter().rev().collect();
-            note(ui, &cur, theme::TEXT_2);
+            note(ui, &cur, theme::text_2());
             if !p.failed.is_empty() {
-                note(ui, &format!("Пропущено (заняты другой программой или нет доступа): {}", p.failed.len()), theme::ORANGE);
+                note(ui, &format!("Пропущено: {} — список покажу в конце", p.failed.len()), theme::orange());
             }
             ui.add_space(6.0);
-            note(ui, "Не вынимай флешку. Окно можно закрыть — работа продолжится, прогресс виден на кнопке «Флешка».", theme::TEXT_2);
-            if ui.button("Отменить").clicked() {
+            note(ui, "Не вынимай флешку. Окно можно закрыть — работа продолжится, прогресс виден на кнопке «Флешка».", theme::text_2());
+            if theme::ghost_button(ui, "Отменить").clicked() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             return None;
@@ -500,19 +534,26 @@ impl Usb {
         // закончили
         let ok = p.error.is_none();
         if ok {
-            ui.label(egui::RichText::new(if restore { "Загружено" } else { "Готово: проекты на флешке" }).strong().color(theme::GREEN));
-            note(ui, &p.summary, theme::TEXT);
+            // не всё скопировалось — это первое, что надо увидеть: после «Готово» могут стереть диск
+            let (text, color) = match (p.failed.is_empty(), restore) {
+                (true, true) => ("Загружено", theme::green()),
+                (true, false) => ("Готово: проекты на флешке", theme::green()),
+                (false, true) => ("Загружено не всё — список ниже", theme::orange()),
+                (false, false) => ("Скопировано не всё — эти файлы остались только на компьютере", theme::orange()),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).strong().color(color)).wrap());
+            note(ui, &p.summary, theme::text());
             if !restore {
-                note(ui, "Теперь извлеки флешку через «Безопасное извлечение устройства» в трее и только потом вынимай.", theme::TEXT_2);
+                note(ui, "Теперь извлеки флешку через «Безопасное извлечение устройства» в трее и только потом вынимай.", theme::text_2());
             }
         } else {
-            ui.label(egui::RichText::new(p.error.clone().unwrap_or_default()).color(theme::RED));
+            ui.label(egui::RichText::new(p.error.clone().unwrap_or_default()).color(theme::red()));
         }
         if !p.failed.is_empty() {
-            egui::CollapsingHeader::new(format!("Не удалось: {} файлов", p.failed.len())).show(ui, |ui| {
+            egui::CollapsingHeader::new(format!("Не удалось: {}", p.failed.len())).default_open(true).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                     for f in &p.failed {
-                        note(ui, f, theme::ORANGE);
+                        note(ui, f, theme::orange());
                     }
                 });
             });
@@ -530,7 +571,7 @@ impl Usb {
         });
         if done {
             self.job = None;
-            self.open = false;
+            self.close();
             if restore && ok {
                 self.rescan = true;
             }

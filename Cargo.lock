@@ -2303,6 +2303,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -4635,6 +4637,7 @@ dependencies = [
  "drag",
  "eframe",
  "egui_extras",
+ "encoding_rs",
  "getrandom",
  "global-hotkey",
  "image",
@@ -4651,6 +4654,8 @@ dependencies = [
  "sysinfo",
  "toml 1.2.3+spec-1.1.0",
  "window-vibrancy",
+ "windows 0.62.2",
+ "winit",
  "winresource",
  "zip",
 ]

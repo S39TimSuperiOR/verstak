@@ -49,7 +49,7 @@ enum PdfReq {
     /// Достать текст постранично (для поиска); низкий приоритет
     Extract(PathBuf),
     /// Каждую страницу в PNG (150 dpi) — в папку рядом с PDF
-    ToPng { path: PathBuf, reply: Sender<Result<Vec<PathBuf>, String>> },
+    ToPng { path: PathBuf, reply: Sender<crate::app::JobResult> },
 }
 
 pub enum PdfResp {
@@ -136,8 +136,12 @@ fn pdf_worker(rx: Receiver<PdfReq>, tx: Sender<PdfResp>, ctx: egui::Context) {
             }
         }
         // устаревшие запросы просмотра (другой файл) выкидываем
-        if let Some(i) = viewer.iter().rposition(|r| matches!(r, PdfReq::Open(_))) {
-            viewer.drain(..i);
+        if let Some(last) = viewer.iter().rposition(|r| matches!(r, PdfReq::Open(_))) {
+            let mut i = 0;
+            viewer.retain(|r| {
+                i += 1;
+                i > last || matches!(r, PdfReq::ToPng { .. }) // конвертация к просмотру не относится
+            });
         }
         let busy = !viewer.is_empty();
         for req in viewer {
@@ -193,7 +197,7 @@ fn pdf_worker(rx: Receiver<PdfReq>, tx: Sender<PdfResp>, ctx: egui::Context) {
                         }
                         Ok(out)
                     })();
-                    let _ = reply.send(r);
+                    let _ = reply.send(r.map(|v| (v, None)));
                 }
             }
             ctx.request_repaint();
@@ -223,7 +227,7 @@ pub struct PdfEngine {
 }
 
 impl PdfEngine {
-    pub fn to_png(&self, path: PathBuf) -> Receiver<Result<Vec<PathBuf>, String>> {
+    pub fn to_png(&self, path: PathBuf) -> Receiver<crate::app::JobResult> {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(PdfReq::ToPng { path, reply: tx });
         rx
@@ -282,10 +286,37 @@ pub struct Viewer {
     /// фоновая загрузка модели/картинки
     load_rx: Option<Receiver<Result<Loaded, String>>>,
     pub zoom: f32,
+    /// где стояла прокрутка в прошлом кадре: при смене масштаба точка под курсором остаётся на месте
+    seen: Seen,
     /// Прокрутить PDF к странице (из результатов поиска)
     pub goto_page: Option<usize>,
     /// Новый документ — сразу в режим правки
     pub start_editing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    zoom: f32,
+    view: egui::Rect,
+    offset: Vec2,
+}
+
+/// Содержимое с масштабом: мелкое стоит по центру, крупное прокручивается и таскается мышью.
+/// `size` — размер при данном масштабе, `paint` рисует в отведённом месте
+fn canvas(ui: &mut egui::Ui, zoom: f32, seen: &mut Seen, size: impl Fn(f32) -> Vec2, paint: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+    let view = ui.available_size();
+    let pad = |z: f32| ((view - size(z)) / 2.0).max(Vec2::ZERO);
+    let mut area = egui::ScrollArea::both().auto_shrink([false, false]).scroll_source(egui::scroll_area::ScrollSource::ALL);
+    if zoom != seen.zoom {
+        let p = ui.input(|i| i.pointer.hover_pos()).filter(|p| seen.view.contains(*p)).unwrap_or(seen.view.center()) - seen.view.min;
+        let at = (seen.offset + p - pad(seen.zoom)) * (zoom / seen.zoom);
+        area = area.scroll_offset((at + pad(zoom) - p).max(Vec2::ZERO));
+    }
+    let out = area.show(ui, |ui| {
+        let (rect, _) = ui.allocate_exact_size(size(zoom).max(view), egui::Sense::hover());
+        paint(ui, egui::Rect::from_center_size(rect.center(), size(zoom)));
+    });
+    *seen = Seen { zoom, view: out.inner_rect, offset: out.state.clamped_offset() };
 }
 
 enum Loaded {
@@ -300,7 +331,7 @@ enum Loaded {
 impl Viewer {
     pub fn open(path: PathBuf, pdf: &PdfEngine, ctx: &egui::Context) -> Option<Self> {
         let kind = kind_of(&path)?;
-        let mut v = Self { path: path.clone(), kind, content: Content::Loading, load_rx: None, zoom: 1.0, goto_page: None, start_editing: false };
+        let mut v = Self { path: path.clone(), kind, content: Content::Loading, load_rx: None, zoom: 1.0, seen: Seen { zoom: 1.0, view: egui::Rect::ZERO, offset: Vec2::ZERO }, goto_page: None, start_editing: false };
         match kind {
             Kind::Pdf => {
                 let _ = pdf.tx.send(PdfReq::Open(path));
@@ -379,7 +410,7 @@ impl Viewer {
             Content::Table(t) => t.info(),
             Content::Doc(d) => {
                 let dirty = if d.dirty() { " · изменён" } else { "" };
-                format!("{} слов{dirty}", d.words())
+                theme::plural(d.words(), "слово", "слова", "слов") + dirty
             }
             Content::Text(t) => t.info(),
             _ => String::new(),
@@ -444,6 +475,7 @@ impl Viewer {
         let path = self.path.clone();
         let zoom = self.zoom;
         let goto = &mut self.goto_page;
+        let seen = &mut self.seen;
         match &mut self.content {
             Content::Loading => {
                 ui.centered_and_justified(|ui| {
@@ -453,52 +485,46 @@ impl Viewer {
             Content::Error(msg) => {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(msg.as_str()).color(theme::ORANGE));
+                    ui.label(egui::RichText::new(msg.as_str()).color(theme::orange()));
                 });
             }
             Content::Pdf { pages, tex, requested } => {
                 let ppp = ctx.pixels_per_point();
                 let mut visible: Vec<usize> = Vec::new();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let avail = ui.available_width();
-                    let w = (avail * zoom).max(100.0);
+                const GAP: f32 = 10.0;
+                let avail = ui.available_width();
+                let width = |z: f32| (avail * z).max(100.0);
+                let height = |w: f32, sz: &Vec2| w * sz.y / sz.x.max(1.0);
+                let size = |z: f32| Vec2::new(width(z), pages.iter().map(|sz| height(width(z), sz) + GAP).sum::<f32>());
+                canvas(ui, zoom, seen, size, |ui, all| {
+                    let w = all.width();
+                    let mut y = all.top();
                     for (i, sz) in pages.iter().enumerate() {
-                        let h = w * sz.y / sz.x.max(1.0);
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+                        let h = height(w, sz);
+                        let rect = egui::Rect::from_min_size(egui::pos2(all.left(), y), Vec2::new(w, h));
+                        y += h + GAP;
                         if *goto == Some(i) {
                             ui.scroll_to_rect(rect, Some(egui::Align::TOP));
                             *goto = None;
                         }
-                        // бумага
-                        ui.painter().rect_filled(rect, 6.0, Color32::WHITE);
-                        // рендерим только видимые страницы и с нужной чёткостью
+                        // рисуем только видимые страницы и с нужной чёткостью
+                        if !ui.is_rect_visible(rect.expand(h)) {
+                            continue;
+                        }
+                        visible.push(i);
+                        ui.painter().rect_filled(rect, 8.0, Color32::WHITE); // бумага
                         let want = ((w * ppp).round() as u32).clamp(200, 2400);
-                        if ui.is_rect_visible(rect.expand(h)) {
-                            visible.push(i);
-                            let have = tex.get(&i).map(|(_, tw)| *tw);
-                            let stale = have.map(|tw| tw.abs_diff(want) > want / 6).unwrap_or(true);
-                            if stale && !requested.contains(&(i, want)) {
-                                requested.insert((i, want));
-                                let _ = pdf.tx.send(PdfReq::Render { path: path.clone(), page: i, width: want });
-                            }
+                        let have = tex.get(&i).map(|(_, tw)| *tw);
+                        let stale = have.map(|tw| tw.abs_diff(want) > want / 6).unwrap_or(true);
+                        if stale && !requested.contains(&(i, want)) {
+                            requested.insert((i, want));
+                            let _ = pdf.tx.send(PdfReq::Render { path: path.clone(), page: i, width: want });
                         }
                         if let Some((t, _)) = tex.get(&i) {
-                            ui.painter().image(
-                                t.id(),
-                                rect,
-                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                            egui::Image::new((t.id(), rect.size())).corner_radius(8).paint_at(ui, rect);
                         } else {
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                format!("стр. {}", i + 1),
-                                egui::FontId::proportional(13.0),
-                                Color32::GRAY,
-                            );
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("стр. {}", i + 1), egui::FontId::proportional(13.0), Color32::GRAY);
                         }
-                        ui.add_space(10.0);
                     }
                 });
                 // в памяти держим только страницы рядом с видимыми — толстый даташит не съест видеопамять
@@ -512,13 +538,8 @@ impl Viewer {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                 let acc = theme::accent();
-                // сцена: мягкий градиент и пятно света под моделью
-                ui.painter().add(theme::gradient_rrect(rect, [14.0; 4], theme::white(14), theme::white(4)));
-                ui.painter().with_clip_rect(rect).add(theme::glow(
-                    egui::pos2(rect.center().x, rect.bottom() - rect.height() * 0.12),
-                    rect.width() * 0.55,
-                    theme::with_alpha(acc.glow2, 0.30),
-                ));
+                // сцена: мягкий градиент
+                theme::gradient(ui.painter(), rect, theme::R_CARD, &theme::Ramp::two(rect, 180.0, theme::film(22), theme::film(6)));
                 if resp.dragged() {
                     let d = resp.drag_delta();
                     *yaw += d.x * 0.01;
@@ -540,11 +561,11 @@ impl Viewer {
                     *yaw += ui.input(|i| i.stable_dt).min(0.05) * 0.5;
                     ctx.request_repaint();
                 }
-                let body = theme::lerp(Color32::from_rgb(0xC4, 0xC9, 0xD6), acc.a, 0.12);
-                model3d::paint(ui, rect.shrink(2.0), gl.clone(), [*yaw, *pitch, *mz, *radius], body, acc.a);
+                let body = theme::lerp(Color32::from_rgb(0xC4, 0xC9, 0xD6), acc, 0.12);
+                model3d::paint(ui, rect.shrink(2.0), gl.clone(), [*yaw, *pitch, *mz, *radius], body, acc);
                 if let Ok(m) = gl.lock() {
                     if let Some(e) = &m.error {
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), theme::ORANGE);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), theme::orange());
                     }
                 }
                 ui.painter().text(
@@ -552,7 +573,7 @@ impl Viewer {
                     egui::Align2::LEFT_BOTTOM,
                     "тяни — вращать · колесо — масштаб · двойной клик — сброс",
                     egui::FontId::proportional(11.0),
-                    theme::TEXT_2,
+                    theme::text_2(),
                 );
             }
             Content::Pcb(v) => v.ui(ui),
@@ -560,15 +581,10 @@ impl Viewer {
             Content::Doc(d) => d.ui(ui, zoom),
             Content::Text(t) => t.ui(ui, zoom),
             Content::Image { tex, size } => {
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    let avail = ui.available_size();
-                    let fit = (avail.x / size.x).min(avail.y / size.y).min(1.0);
-                    let s = *size * fit * zoom;
-                    // светлая «шахматка» не нужна: QR и сканы обычно непрозрачные
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(((avail.y - s.y) / 2.0).max(0.0));
-                        ui.add(egui::Image::new((tex.id(), s)).corner_radius(8));
-                    });
+                let avail = ui.available_size();
+                let fit = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+                canvas(ui, zoom, seen, |z| *size * fit * z, |ui, rect| {
+                    egui::Image::new((tex.id(), rect.size())).corner_radius(8).paint_at(ui, rect);
                 });
             }
         }

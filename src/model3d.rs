@@ -70,12 +70,13 @@ pub fn load(path: &Path) -> Result<MeshData, String> {
 /// Треугольники в исходных координатах файла (мм), без центровки — для конвертеров
 pub fn load_triangles(path: &Path) -> Result<Vec<Tri>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
+    let tris = match ext.as_str() {
         "stl" => load_stl(path),
         "3mf" => load_3mf(path),
         "obj" => load_obj(path),
         _ => Err(format!("Формат .{ext} пока не поддерживается")),
-    }
+    }?;
+    if tris.is_empty() { Err("В файле нет треугольников".into()) } else { Ok(tris) }
 }
 
 /// OBJ: строки `v x y z` и `f a b c [d…]` (многоугольники режем веером, индексы с 1, могут быть отрицательными)
@@ -130,60 +131,135 @@ fn load_stl(path: &Path) -> Result<Vec<Tri>, String> {
     Ok(tris)
 }
 
-/// 3MF — это zip с XML: <vertex x y z/> и <triangle v1 v2 v3/> внутри каждого <mesh>.
+/// 3MF — это zip с XML. Тела лежат в <object>, могут собираться из других тел (<component>, в том числе
+/// из соседнего файла архива), а на стол их ставит <build>: у каждого своя матрица поворота и сдвига.
 fn load_3mf(path: &Path) -> Result<Vec<Tri>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Не zip-архив 3MF: {e}"))?;
-    let mut tris = Vec::new();
+    let (mut bodies, mut plate) = (Bodies::new(), Vec::new());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map(|n| n.to_ascii_lowercase()).unwrap_or_default();
+        let name = entry.name().map(|n| part_name(&n)).unwrap_or_default();
         if !name.ends_with(".model") {
             continue;
         }
         let mut xml = String::new();
         entry.read_to_string(&mut xml).map_err(|e| e.to_string())?;
-        parse_3mf_model(&xml, &mut tris);
+        plate.extend(read_3mf_part(&name, &xml, &mut bodies)?);
     }
-    Ok(tris)
+    Ok(assemble_3mf(&bodies, &plate))
 }
 
-fn attr(tag: &str, name: &str) -> Option<f32> {
-    let key = format!(" {name}=\"");
-    let start = tag.find(&key)? + key.len();
-    let end = tag[start..].find('"')? + start;
-    tag[start..end].trim().parse().ok()
+/// Матрица 3MF: три оси и сдвиг, точка умножается на неё слева
+type Mat = [[f32; 3]; 4];
+const SAME: Mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+
+/// Тело: своя сетка и части, из которых оно собрано
+#[derive(Default)]
+struct Body {
+    mesh: Vec<Tri>,
+    parts: Vec<Place>,
 }
 
-pub fn parse_3mf_model(xml: &str, tris: &mut Vec<[[f32; 3]; 3]>) {
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut rest = xml;
-    while let Some(lt) = rest.find('<') {
-        rest = &rest[lt + 1..];
-        let Some(gt) = rest.find('>') else { break };
-        let tag = &rest[..gt];
-        rest = &rest[gt + 1..];
-        // имена тегов могут быть с префиксом пространства имён (m:vertex)
-        let name = tag.split_whitespace().next().unwrap_or("");
-        let local = name.rsplit(':').next().unwrap_or(name);
-        let tag_sp = format!(" {}", tag.replace(['\n', '\t', '\r'], " "));
-        match local {
-            "mesh" => verts.clear(),
-            "vertex" => {
-                if let (Some(x), Some(y), Some(z)) = (attr(&tag_sp, "x"), attr(&tag_sp, "y"), attr(&tag_sp, "z")) {
-                    verts.push([x, y, z]);
-                }
-            }
-            "triangle" => {
-                let idx = |n| attr(&tag_sp, n).map(|v| v as usize);
-                if let (Some(a), Some(b), Some(c)) = (idx("v1"), idx("v2"), idx("v3")) {
-                    if a < verts.len() && b < verts.len() && c < verts.len() {
-                        tris.push([verts[a], verts[b], verts[c]]);
+/// Тело, поставленное на место: файл в архиве, номер, матрица
+struct Place {
+    file: String,
+    id: String,
+    at: Mat,
+}
+
+type Bodies = std::collections::BTreeMap<(String, String), Body>;
+
+/// «/3D/Objects/a.model» и «3D/Objects/a.model» — одно и то же
+fn part_name(n: &str) -> String {
+    n.trim_start_matches('/').to_lowercase()
+}
+
+/// Прочитать одну часть 3MF: тела складываем в `bodies`, возвращаем то, что стоит на столе
+fn read_3mf_part(file: &str, xml: &str, bodies: &mut Bodies) -> Result<Vec<Place>, String> {
+    use quick_xml::events::{BytesStart, Event};
+    let text = |e: &BytesStart, name: &str| e.attributes().with_checks(false).flatten().find(|a| a.key.local_name().as_ref() == name).map(|a| a.value.to_string());
+    let num = |e: &BytesStart, name: &str| text(e, name).and_then(|v| v.trim().parse::<f32>().ok());
+    let place = |e: &BytesStart, mm: f32| {
+        let n: Vec<f32> = text(e, "transform").unwrap_or_default().split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let at = if n.len() == 12 { [[n[0], n[1], n[2]], [n[3], n[4], n[5]], [n[6], n[7], n[8]], [n[9] * mm, n[10] * mm, n[11] * mm]] } else { SAME };
+        Place { file: text(e, "path").map(|p| part_name(&p)).unwrap_or(file.to_string()), id: text(e, "objectid").unwrap_or_default(), at }
+    };
+    let mut r = quick_xml::Reader::from_str(xml);
+    let (mut verts, mut body, mut id) = (Vec::<[f32; 3]>::new(), Body::default(), String::new());
+    let (mut plate, mut mm) = (Vec::new(), 1.0);
+    loop {
+        match r.read_event().map_err(|e| format!("3MF повреждён: {e}"))? {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                "model" => {
+                    mm = match text(&e, "unit").as_deref() {
+                        Some("micron") => 0.001,
+                        Some("centimeter") => 10.0,
+                        Some("meter") => 1000.0,
+                        Some("inch") => 25.4,
+                        Some("foot") => 304.8,
+                        _ => 1.0,
                     }
                 }
+                "object" => {
+                    id = text(&e, "id").unwrap_or_default();
+                    body = Body::default();
+                }
+                "mesh" => verts.clear(),
+                "vertex" => {
+                    if let (Some(x), Some(y), Some(z)) = (num(&e, "x"), num(&e, "y"), num(&e, "z")) {
+                        verts.push([x * mm, y * mm, z * mm]);
+                    }
+                }
+                "triangle" => {
+                    let v = |n| num(&e, n).and_then(|i| verts.get(i as usize)).copied();
+                    if let (Some(a), Some(b), Some(c)) = (v("v1"), v("v2"), v("v3")) {
+                        body.mesh.push([a, b, c]);
+                    }
+                }
+                "component" => body.parts.push(place(&e, mm)),
+                "item" => plate.push(place(&e, mm)),
+                _ => {}
+            },
+            Event::End(e) if e.local_name().as_ref() == "object" => {
+                bodies.insert((file.to_string(), std::mem::take(&mut id)), std::mem::take(&mut body));
             }
+            Event::Eof => return Ok(plate),
             _ => {}
         }
+    }
+}
+
+/// Все тела на своих местах. Ничего не поставлено на стол — показываем тела как есть
+fn assemble_3mf(bodies: &Bodies, plate: &[Place]) -> Vec<Tri> {
+    let mut out = Vec::new();
+    for p in plate {
+        put(bodies, p, &SAME, 8, &mut out);
+    }
+    if plate.is_empty() {
+        out = bodies.values().flat_map(|b| b.mesh.iter().copied()).collect();
+    }
+    out
+}
+
+fn put(bodies: &Bodies, p: &Place, outer: &Mat, depth: usize, out: &mut Vec<Tri>) {
+    let Some(b) = bodies.get(&(p.file.clone(), p.id.clone())) else { return };
+    let axis = |v: [f32; 3], m: &Mat| [0, 1, 2].map(|k| v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k]);
+    let point = |v: [f32; 3], m: &Mat| {
+        let a = axis(v, m);
+        [0, 1, 2].map(|k| a[k] + m[3][k])
+    };
+    let m: Mat = [axis(p.at[0], outer), axis(p.at[1], outer), axis(p.at[2], outer), point(p.at[3], outer)];
+    // зеркальная матрица выворачивает грани наизнанку — возвращаем порядок вершин
+    let [a, b1, c, _] = m;
+    let mirror = a[0] * (b1[1] * c[2] - b1[2] * c[1]) - a[1] * (b1[0] * c[2] - b1[2] * c[0]) + a[2] * (b1[0] * c[1] - b1[1] * c[0]) < 0.0;
+    out.extend(b.mesh.iter().map(|t| {
+        let t = t.map(|v| point(v, &m));
+        if mirror { [t[0], t[2], t[1]] } else { t }
+    }));
+    // глубина и предел — от файла, где тела ссылаются друг на друга по кругу
+    if depth > 0 && out.len() < 10_000_000 {
+        b.parts.iter().for_each(|c| put(bodies, c, &m, depth - 1, out));
     }
 }
 
@@ -399,14 +475,34 @@ mod tests {
             <triangle v1="0" v2="1" v3="99"/></triangles></mesh></object>
             <m:object><m:mesh><m:vertex x="1" y="1" z="1"/><m:vertex x="2" y="1" z="1"/><m:vertex x="1" y="2" z="1"/>
             <m:triangle v1="0" v2="1" v3="2"/></m:mesh></m:object></resources></model>"#;
-        let mut tris = Vec::new();
-        parse_3mf_model(xml, &mut tris);
+        let mut bodies = Bodies::new();
+        let plate = read_3mf_part("a", xml, &mut bodies).unwrap();
+        let tris = assemble_3mf(&bodies, &plate);
         assert_eq!(tris.len(), 3, "битый индекс 99 пропускается, вторая сетка со своими индексами");
         let m = build(&tris).unwrap();
         assert_eq!(m.triangles, 3);
         assert_eq!(m.size, [10.0, 20.0, 5.0]);
         // отцентровано и уложено в куб [-1, 1]
         assert!(m.verts.chunks(6).all(|v| v[0].abs() <= 1.0001 && v[1].abs() <= 1.0001 && v[2].abs() <= 1.0001));
+    }
+
+    #[test]
+    fn puts_3mf_parts_where_they_belong() {
+        let mut bodies = Bodies::new();
+        let part = r#"<model unit="millimeter"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/>
+            <vertex x="0" y="2" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#;
+        // сборка: деталь из соседнего файла, повёрнутая на 90° вокруг Z, и её зеркало; на столе всё сдвинуто на 100
+        let root = r#"<model><resources><object id="7"><components>
+            <component p:path="/3D/Objects/Part.model" objectid="1" transform="0 1 0 -1 0 0 0 0 1 10 0 0"/>
+            <component p:path="/3D/Objects/Part.model" objectid="1" transform="-1 0 0 0 1 0 0 0 1 0 0 0"/>
+            </components></object></resources><build><item objectid="7" transform="1 0 0 0 1 0 0 0 1 100 0 5"/></build></model>"#;
+        let mut plate = read_3mf_part("3d/3dmodel.model", root, &mut bodies).unwrap();
+        plate.extend(read_3mf_part(&part_name("3D/Objects/part.model"), part, &mut bodies).unwrap());
+        assert_eq!(assemble_3mf(&bodies, &plate), vec![[[110.0, 0.0, 5.0], [110.0, 1.0, 5.0], [108.0, 0.0, 5.0]], [[100.0, 0.0, 5.0], [100.0, 2.0, 5.0], [99.0, 0.0, 5.0]]]);
+        // дюймы — в миллиметры
+        let mut bodies = Bodies::new();
+        read_3mf_part("a", &part.replace("millimeter", "inch"), &mut bodies).unwrap();
+        assert_eq!(assemble_3mf(&bodies, &[])[0][2], [0.0, 50.8, 0.0]);
     }
 
     #[test]

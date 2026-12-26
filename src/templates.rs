@@ -30,8 +30,17 @@ pub struct Template {
     pub files: Vec<TemplateFile>,
 }
 
+impl Template {
+    /// Есть ли в шаблоне подстановка {{…}}: чего в нём нет, о том и не спрашиваем
+    pub fn uses(&self, key: &str) -> bool {
+        let mark = format!("{{{{{key}}}}}");
+        [&self.readme, &self.gitignore].into_iter().chain(self.files.iter().map(|f| &f.content)).any(|t| t.contains(&mark))
+    }
+}
+
 const BUILTIN: &[(&str, &str)] = &[
     ("esp32-device", include_str!("../templates/esp32-device.toml")),
+    ("3d-part", include_str!("../templates/3d-part.toml")),
     ("kicad-board", include_str!("../templates/kicad-board.toml")),
     ("stm32-baremetal", include_str!("../templates/stm32-baremetal.toml")),
     ("client-order", include_str!("../templates/client-order.toml")),
@@ -104,6 +113,9 @@ mod tests {
         for (id, text) in BUILTIN {
             toml::from_str::<Template>(text).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
-        assert_eq!(builtin_only().len(), BUILTIN.len());
+        let all = builtin_only();
+        assert_eq!(all.len(), BUILTIN.len());
+        let mcu: Vec<&str> = all.iter().filter(|t| t.uses("mcu")).map(|t| t.id.as_str()).collect();
+        assert_eq!(mcu, ["esp32-device", "kicad-board", "stm32-baremetal"], "о контроллере спрашиваем только там, где он есть");
     }
 }

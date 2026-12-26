@@ -100,7 +100,7 @@ pub fn run(conv: &Conv, files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             .iter()
             .map(|f| {
                 let suffix = if ext(f) == "stl" { "_bin" } else { "" };
-                write_stl(&model3d::load_triangles(f)?, &sibling(f, "stl", suffix))
+                write_stl(&model3d::load_triangles(f)?, &sibling(f, "stl", suffix), "")
             })
             .collect(),
         Conv::BinToHex(addr) => files.iter().map(|f| bin_to_hex(f, *addr)).collect(),
@@ -108,9 +108,8 @@ pub fn run(conv: &Conv, files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         Conv::TableToXlsx => files
             .iter()
             .map(|f| {
-                let sheets: Vec<(String, Vec<Vec<String>>)> = crate::office::load_table(f)?.into_iter().map(|s| (s.name, s.rows)).collect();
                 let dst = sibling(f, "xlsx", "");
-                std::fs::write(&dst, crate::xlsx::create(&sheets)?).map_err(|e| e.to_string())?;
+                std::fs::write(&dst, crate::xlsx::create_cells(&crate::office::load_typed(f)?)?).map_err(|e| e.to_string())?;
                 Ok(dst)
             })
             .collect(),
@@ -133,10 +132,22 @@ fn open_image(p: &Path) -> Result<image::DynamicImage, String> {
     image::open(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// Прозрачное — на белый лист: в JPEG и PDF прозрачности нет, без этого фон логотипа становился чёрным
+fn on_white(img: &image::DynamicImage) -> image::DynamicImage {
+    if !img.color().has_alpha() {
+        return image::DynamicImage::ImageRgb8(img.to_rgb8());
+    }
+    let rgba = img.to_rgba8();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        image::Rgb([r, g, b].map(|c| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8))
+    }))
+}
+
 fn image_to(p: &Path, e: &str) -> Result<PathBuf, String> {
     let img = open_image(p)?;
     let out = sibling(p, e, "");
-    let img = if e == "jpg" { image::DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
+    let img = if e == "jpg" { on_white(&img) } else { img };
     img.save(&out).map_err(|err| format!("{}: {err}", out.display()))?;
     Ok(out)
 }
@@ -144,7 +155,7 @@ fn image_to(p: &Path, e: &str) -> Result<PathBuf, String> {
 fn save_jpeg(img: &image::DynamicImage, out: &Path, quality: u8) -> Result<(), String> {
     let f = std::fs::File::create(out).map_err(|e| e.to_string())?;
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), quality);
-    enc.encode_image(&image::DynamicImage::ImageRgb8(img.to_rgb8())).map_err(|e| e.to_string())
+    enc.encode_image(&on_white(img)).map_err(|e| e.to_string())
 }
 
 fn image_compress(p: &Path) -> Result<PathBuf, String> {
@@ -184,11 +195,9 @@ pub fn images_to_pdf(files: &[PathBuf]) -> Result<PathBuf, String> {
     for p in &imgs {
         let img = open_image(p)?;
         let img = if img.width().max(img.height()) > 3000 { img.resize(3000, 3000, image::imageops::FilterType::Lanczos3) } else { img };
-        let rgb = img.to_rgb8();
+        let rgb = on_white(&img);
         let mut jpg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88)
-            .encode_image(&image::DynamicImage::ImageRgb8(rgb.clone()))
-            .map_err(|e| e.to_string())?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88).encode_image(&rgb).map_err(|e| e.to_string())?;
         let (w, h) = (rgb.width(), rgb.height());
         let (pw, ph) = (w as f32 * 72.0 / 150.0, h as f32 * 72.0 / 150.0);
         let img_id = objs.len() + 1;
@@ -234,7 +243,7 @@ pub fn images_to_pdf(files: &[PathBuf]) -> Result<PathBuf, String> {
 // ------------------------------------------------------------------ таблицы
 
 fn table_to_csv(p: &Path) -> Result<Vec<PathBuf>, String> {
-    let sheets = crate::office::load_table(p)?;
+    let sheets = crate::office::load_typed(p)?;
     let many = sheets.len() > 1;
     let q = |s: &str| {
         if s.contains([',', '"', '\n', ';']) {
@@ -244,16 +253,17 @@ fn table_to_csv(p: &Path) -> Result<Vec<PathBuf>, String> {
         }
     };
     let mut out = Vec::new();
-    for sh in sheets {
-        if sh.rows.iter().all(|r| r.iter().all(|c| c.is_empty())) {
+    for (name, rows) in sheets {
+        if rows.iter().all(|r| r.iter().all(|c| c.is_empty())) {
             continue;
         }
-        let safe: String = sh.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == ' ' { c } else { '_' }).collect();
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == ' ' { c } else { '_' }).collect();
         let dst = sibling(p, "csv", &if many { format!("_{}", safe.trim()) } else { String::new() });
         // BOM в начале — чтобы Excel открыл кириллицу правильно
         let mut text = String::from("\u{FEFF}");
-        for r in &sh.rows {
-            text += &r.iter().map(|c| q(c)).collect::<Vec<_>>().join(",");
+        for r in &rows {
+            let last = r.iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1);
+            text += &r[..last].iter().map(|c| q(&c.text())).collect::<Vec<_>>().join(",");
             text.push('\n');
         }
         std::fs::write(&dst, text).map_err(|e| e.to_string())?;
@@ -267,10 +277,13 @@ fn table_to_csv(p: &Path) -> Result<Vec<PathBuf>, String> {
 
 // ------------------------------------------------------------------ 3D
 
-pub fn write_stl(tris: &[Tri], out: &Path) -> Result<PathBuf, String> {
+/// `note` — пометка в заголовке файла, программы её не показывают
+pub fn write_stl(tris: &[Tri], out: &Path, note: &str) -> Result<PathBuf, String> {
     let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
     let mut header = [0u8; 80];
-    header[..19].copy_from_slice(b"Verstak binary STL ");
+    for (h, b) in header.iter_mut().zip(b"Verstak binary STL ".iter().chain(note.as_bytes())) {
+        *h = *b;
+    }
     f.write_all(&header).map_err(|e| e.to_string())?;
     f.write_all(&(tris.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
     for t in tris {
@@ -434,14 +447,19 @@ pub fn find_kicad_cli() -> Option<PathBuf> {
             }
         }
     }
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
-    for v in ["10.0", "9.0", "8.0"] {
-        let p = PathBuf::from(&pf).join("KiCad").join(v).join("bin").join(exe);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    // Program Files\KiCad\9.0 или другая папка из списка «Приложения»; новая версия — первой, старше 8 не подходят
+    let pf = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into())).join("KiCad");
+    let usual = std::fs::read_dir(pf).into_iter().flatten().flatten().map(|e| e.path());
+    let listed = crate::actions::installed().into_iter().filter(|(name, _)| name.starts_with("KiCad")).map(|(_, d)| d);
+    newest_kicad(usual.chain(listed).collect()).into_iter().map(|d| d.join("bin").join(exe)).find(|p| p.is_file())
+}
+
+/// Папки KiCad от новой версии к старой; без номера в имени — в конце
+fn newest_kicad(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let version = |d: &Path| d.file_name().and_then(|n| n.to_str()?.parse::<f32>().ok());
+    dirs.retain(|d| version(d).is_none_or(|v| v >= 8.0));
+    dirs.sort_by(|a, b| version(b).partial_cmp(&version(a)).unwrap_or(std::cmp::Ordering::Equal));
+    dirs
 }
 
 fn kicad(cli: &Path, args: &[&str]) -> Result<(), String> {
@@ -476,7 +494,7 @@ pub fn pos_to_cpl(kicad_csv: &str) -> String {
 }
 
 fn production(pcb: &Path) -> Result<Vec<PathBuf>, String> {
-    let cli = find_kicad_cli().ok_or("Не найден kicad-cli — он ставится вместе с KiCad 8/9 (C:\\Program Files\\KiCad\\9.0\\bin)")?;
+    let cli = find_kicad_cli().ok_or("Не найден kicad-cli — он ставится вместе с KiCad, нужна версия 8 или новее")?;
     let name = pcb.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "board".into());
     // папка выпуска: releases/ проекта, если есть, иначе рядом с платой
     let base = pcb
@@ -546,6 +564,22 @@ fn production(pcb: &Path) -> Result<Vec<PathBuf>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn newest_kicad_first() {
+        let dirs = [r"D:\Soft\KiCad", r"C:\KiCad\8.0", r"C:\KiCad\7.0", r"C:\KiCad\10.0", r"D:\KiCad\9.0"].map(PathBuf::from).to_vec();
+        let names: Vec<String> = newest_kicad(dirs).iter().map(|d| d.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names, ["10.0", "9.0", "8.0", "KiCad"], "старше 8 — не подходит");
+    }
+
+    #[test]
+    fn transparent_becomes_white_not_black() {
+        let mut img = image::RgbaImage::new(3, 1); // (0,0,0,0) — прозрачный
+        img.put_pixel(1, 0, image::Rgba([200, 0, 0, 255]));
+        img.put_pixel(2, 0, image::Rgba([0, 0, 0, 128]));
+        let rgb = on_white(&image::DynamicImage::ImageRgba8(img)).to_rgb8();
+        assert_eq!([rgb.get_pixel(0, 0).0, rgb.get_pixel(1, 0).0, rgb.get_pixel(2, 0).0], [[255; 3], [200, 0, 0], [127; 3]]);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("verstak_conv_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -580,7 +614,7 @@ mod tests {
     fn stl_3mf_obj_roundtrip() {
         let d = tmp("3d");
         let tris: Vec<Tri> = vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 5.0]]];
-        let stl = write_stl(&tris, &d.join("a.stl")).unwrap();
+        let stl = write_stl(&tris, &d.join("a.stl"), "").unwrap();
         let back = model3d::load_triangles(&stl).unwrap();
         assert_eq!(back, tris);
         let m3 = write_3mf(&tris, &d.join("a.3mf")).unwrap();
