@@ -71,8 +71,8 @@ pub fn latin(p: &str) -> bool {
 
 /// Мусор, который не нужен в копии
 const JUNK_FILES: &[&str] = &["Thumbs.db", "desktop.ini", ".DS_Store"];
-/// Служебные файлы запущенного Верстака: первый занят им самим и не читается
-const OWN_FILES: &[&str] = &["instance.lock", "show.req"];
+/// Служебные файлы запущенного Верстака: первый занят им самим и не читается, последний меняется на ходу
+const OWN_FILES: &[&str] = &["instance.lock", "show.req", "crash.now"];
 /// Уже сжатые форматы — кладём без сжатия, так быстрее
 const STORED_EXT: &[&str] = &[
     "zip", "7z", "rar", "gz", "tgz", "xz", "bz2", "jpg", "jpeg", "png", "webp", "gif", "heic", "mp4", "mkv", "mov", "avi", "mp3", "aac", "ogg", "flac", "m4a", "docx", "xlsx", "pptx", "3mf", "apk", "iso", "exe", "msi", "dll", "pdf",
@@ -977,7 +977,7 @@ mod tests {
         }
         let own = root.join("own");
         std::fs::create_dir_all(&own).unwrap();
-        for n in ["config.toml", "instance.lock", "show.req"] {
+        for n in ["config.toml", "instance.lock", "show.req", "crash.now"] {
             std::fs::write(own.join(n), "x").unwrap();
         }
         #[cfg(windows)]

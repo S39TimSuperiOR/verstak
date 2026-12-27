@@ -24,6 +24,7 @@ mod pcb;
 mod preview;
 mod project;
 mod recent;
+mod reopen;
 mod safe;
 mod search;
 mod shelf;
@@ -47,19 +48,18 @@ pub fn crash_log_path() -> std::path::PathBuf {
     config::app_dir().join("crash.log")
 }
 
+pub fn log_crash(text: &str) {
+    let msg = format!("==== {} · Верстак {}\n{text}\n\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crash_log_path()) {
+        use std::io::Write;
+        let _ = f.write_all(msg.as_bytes());
+    }
+}
+
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let bt = std::backtrace::Backtrace::force_capture();
-        let msg = format!(
-            "==== {} · Верстак {}\n{info}\n{bt}\n\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            env!("CARGO_PKG_VERSION")
-        );
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crash_log_path()) {
-            use std::io::Write;
-            let _ = f.write_all(msg.as_bytes());
-        }
+        log_crash(&format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
         default(info);
     }));
 }
@@ -106,13 +106,21 @@ fn self_test() -> i32 {
 }
 
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--self-test") {
+    let asked = |what: &str| std::env::args_os().any(|a| a == what);
+    if asked("--self-test") {
         std::process::exit(self_test());
     }
-    if std::env::args().any(|a| a == "--version") {
+    if asked("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // в отладочной сборке сторожа нет: отладчику нужен сам Верстак
+    if !cfg!(debug_assertions) && !asked(reopen::WINDOW) {
+        if let Some(code) = reopen::guard() {
+            std::process::exit(code);
+        }
+    }
+    let born = std::time::Instant::now();
     // Один экземпляр: держим блокировку файла всё время работы.
     let _ = std::fs::create_dir_all(config::app_dir());
     install_panic_hook();
@@ -132,6 +140,8 @@ fn main() -> eframe::Result<()> {
         },
         Err(_) => None,
     };
+    reopen::begin();
+    let fell = reopen::after_fall().is_some();
 
     let drawer = config::Config::load().dock_right;
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -157,7 +167,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([16.0, 84.0])
             .with_min_inner_size([16.0, 84.0])
     } else {
-        viewport.with_inner_size([1000.0, 700.0]).with_min_inner_size([380.0, 360.0])
+        // открылись снова после сбоя — не перебиваем: человек уже может быть занят другим окном
+        viewport.with_active(!fell).with_inner_size([1000.0, 700.0]).with_min_inner_size([380.0, 360.0])
     };
     // depth_buffer — для 3D-просмотра моделей
     let options = eframe::NativeOptions { viewport, depth_buffer: 24, ..Default::default() };
@@ -167,6 +178,11 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(app::VerstakApp::new(cc)))),
     );
     if let Err(e) = &run {
+        if fell || born.elapsed().as_secs() > 20 {
+            // окно уже работало, а теперь Windows его не даёт: сбросился или обновился драйвер видеокарты. Сторож откроет снова
+            log_crash(&format!("Окно пропало: {e}"));
+            std::process::exit(reopen::LOST);
+        }
         // консоли у программы нет: без окна человек увидел бы только «ничего не происходит»
         platform::alert(&format!(
             "Верстак не смог открыть своё окно.\n\nОбычно помогает драйвер видеокарты с сайта её производителя: нужна поддержка OpenGL 2.0 или новее. \

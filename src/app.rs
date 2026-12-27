@@ -495,14 +495,14 @@ impl VerstakApp {
         if app.cfg.autostart && actions::autostart_enabled() != Some(false) && !actions::is_foreign_copy() {
             let _ = actions::set_autostart(true);
         }
-        // прошлый запуск упал — скажем, где журнал (один раз)
-        let crash = crate::crash_log_path();
+        // открылись снова после сбоя или в журнале появилось что-то ещё — скажем об этом один раз
         let seen = config::app_dir().join("crash.seen");
-        if let (Some(c), s) = (crate::safe::mtime(&crash), crate::safe::mtime(&seen)) {
-            if s.is_none_or(|s| s < c) {
-                app.notify(format!("Прошлый запуск завершился с ошибкой. Журнал: {}", crash.display()), true);
-                let _ = std::fs::write(&seen, b"");
-            }
+        let crash = crate::safe::mtime(&crate::crash_log_path());
+        let missed = crash.is_some_and(|c| crate::safe::mtime(&seen).is_none_or(|s| s < c));
+        let old = "В прошлый раз в Верстаке случилась ошибка. Журнал ошибок — в «Настройки → Данные»";
+        if let Some(m) = crate::reopen::after_fall().or(missed.then(|| old.to_string())) {
+            app.notify(m, true);
+            let _ = std::fs::write(&seen, b"");
         }
         app.find_works();
         app.watch_folders();
@@ -660,6 +660,7 @@ impl VerstakApp {
             }
             Leave::Quit => {
                 self.quitting = true;
+                crate::reopen::quit();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Leave::Update => {
@@ -1354,7 +1355,9 @@ impl VerstakApp {
     }
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
+        // «Настройки → Данные» не рвём между строками
+        let text = text.into().replace(" → ", "\u{a0}→\u{a0}");
+        self.toast = Some(Toast { text, error, at: Instant::now() });
         // панель спрятана — об ошибке напомнит точка на язычке
         self.news |= error && self.cfg.dock_right && self.drawer == Drawer::Closed;
     }
@@ -2279,10 +2282,13 @@ impl eframe::App for VerstakApp {
             self.tab = Tab::Shelf;
             self.notify(format!("На полке +{n}"), false);
         }
+        // упадём — сторож откроет Верстак таким же: с панелью, если с ней работали, или одним язычком
+        crate::reopen::shown(ctx.input(|i| i.focused) && (!self.cfg.dock_right || self.drawer != Drawer::Closed));
         // повторный запуск Verstak.exe просит показать панель
         if self.drawer == Drawer::Closed {
             let req = crate::show_request_path();
-            if req.exists() {
+            // первый кадр ставит окно на место, а размер экрана Windows сообщает не сразу: до этого панель не выдвинуть
+            if req.exists() && self.mode_applied && (!self.cfg.dock_right || self.drawer_geo(ctx).is_some()) {
                 let _ = std::fs::remove_file(&req);
                 if self.cfg.dock_right {
                     self.drawer_open(ctx);

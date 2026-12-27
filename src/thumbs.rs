@@ -51,7 +51,9 @@ impl Thumbs {
                 stack.extend(want.try_iter());
                 // сначала то, что попросили последним: это на экране прямо сейчас
                 let Some(k) = stack.pop() else { continue };
-                let img = if crate::safe::is_online_only(&k.0) { None } else { shell::thumbnail(&k.0, SIDE) };
+                // картинку рисует чужая программа внутри нашей (КОМПАС, Adobe…): упадёт на файле дважды — обойдёмся значком
+                let now = if crate::safe::is_online_only(&k.0) { None } else { crate::reopen::reading(&k.0) };
+                let img = now.and_then(|_now| shell::thumbnail(&k.0, SIDE));
                 if done.send((k, img)).is_err() {
                     return;
                 }
