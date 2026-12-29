@@ -301,6 +301,34 @@ pub fn alert(text: &str) {
     eprintln!("{text}");
 }
 
+/// Windows уже выключается или завершает сеанс
+#[cfg(windows)]
+pub fn shutting_down() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    // SAFETY: просто вопрос к системе
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn shutting_down() -> bool {
+    false
+}
+
+/// У сторожа (см. reopen.rs) окна нет: передаём право выйти вперёд Верстаку, которого он запустил, и убираем
+/// «часики» у курсора — Windows держит их, пока программа не спросит про сообщения
+#[cfg(windows)]
+pub fn hand_over(pid: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PeekMessageW, MSG, PM_REMOVE};
+    // SAFETY: обычные вызовы; сообщений у сторожа нет, и PeekMessageW их не ждёт
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_REMOVE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hand_over(_pid: u32) {}
+
 /// Включены ли в Windows «Эффекты анимации» (Параметры → Специальные возможности). Выключены — и мы ничего не двигаем
 #[cfg(windows)]
 pub fn animations() -> bool {

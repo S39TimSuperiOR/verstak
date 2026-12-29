@@ -78,12 +78,31 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#AppExe}"; Flags: runhidden
 ru.WelcomeLabel2=Будет установлен [name/ver].%n%nВерстак — панель у правого края экрана со всеми твоими проектами: поиск, просмотр PDF, 3D и плат, полка файлов, GitHub и резервная копия на флешку.%n%nПроекты и настройки не затрагиваются.
 
 [Code]
+var
+  Closed, Installed: Boolean;
+
 // Верстак мог быть запущен — закрываем, иначе Windows не даст заменить exe
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Closed := ResultCode = 0;
   Sleep(600);
   Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+// Установка сорвалась (файл занят, не пустил антивирус, нажали «Отмена») — открываем снова тот Верстак, который закрыли
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+begin
+  if Closed and not Installed then
+    Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;

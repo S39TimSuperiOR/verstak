@@ -289,6 +289,11 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         let cwd = std::env::temp_dir();
         if on {
             let val = format!("\"{}\"", exe.display());
+            if startup_marked_off() {
+                // без этого галочка стояла бы, а Верстак не запускался: пометка Windows сильнее записи в Run
+                let mark = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+                let _ = run_hidden("reg", &["delete", mark, "/v", "Verstak", "/f"], &cwd);
+            }
             run_hidden("reg", &["add", key, "/v", "Verstak", "/t", "REG_SZ", "/d", &val, "/f"], &cwd)
         } else {
             // значения может и не быть — это не ошибка
@@ -315,19 +320,37 @@ pub fn is_foreign_copy() -> bool {
     cur != inst.canonicalize().ok()
 }
 
-/// Включён ли автозапуск на самом деле (его мог поставить установщик). None — не Windows или не удалось узнать.
+/// Включён ли автозапуск на самом деле: его мог поставить установщик, а выключить — «Диспетчер задач» или «Параметры».
+/// None — не Windows
 pub fn autostart_enabled() -> Option<bool> {
     #[cfg(windows)]
     {
-        let out = hidden(Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Verstak"]))
-            .output()
-            .ok()?;
-        Some(out.status.success())
+        let run = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        Some(startup_byte(run).is_some() && !startup_marked_off())
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+/// Автозапуск, выключенный в «Диспетчере задач» или «Параметрах», Windows не удаляет, а помечает рядом нечётным первым байтом
+#[cfg(windows)]
+fn startup_marked_off() -> bool {
+    let mark = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    startup_byte(mark).is_some_and(|b| b % 2 == 1)
+}
+
+/// Первый байт записи «Verstak» в этом разделе реестра пользователя
+#[cfg(windows)]
+fn startup_byte(key: windows::core::PCWSTR) -> Option<u8> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY};
+    let mut buf = [0u8; 4096];
+    let mut size = buf.len() as u32;
+    // SAFETY: реестр только читаем, размер буфера передан
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("Verstak"), RRF_RT_ANY, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
+    r.is_ok().then_some(buf[0])
 }
 
 /// Показать файл в Проводнике (с выделением)

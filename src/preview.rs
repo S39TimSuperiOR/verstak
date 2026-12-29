@@ -145,6 +145,10 @@ fn pdf_worker(rx: Receiver<PdfReq>, tx: Sender<PdfResp>, ctx: egui::Context) {
         }
         let busy = !viewer.is_empty();
         for req in viewer {
+            // открыть вручную можно любой PDF, но если на нём упадём — будет известно, на каком
+            let _now = match &req {
+                PdfReq::Open(p) | PdfReq::Extract(p) | PdfReq::Render { path: p, .. } | PdfReq::ToPng { path: p, .. } => crate::reopen::reading(p),
+            };
             match req {
                 PdfReq::Open(path) => {
                     current = None;
@@ -207,7 +211,7 @@ fn pdf_worker(rx: Receiver<PdfReq>, tx: Sender<PdfResp>, ctx: egui::Context) {
             if let Some(path) = extract.pop_front() {
                 let mut pages = Vec::new();
                 let small = std::fs::metadata(&path).map(|m| m.len() <= 40 * 1024 * 1024).unwrap_or(false);
-                if small {
+                if let Some(_now) = small.then(|| crate::reopen::reading(&path)).flatten() {
                     if let Ok(doc) = pdfium.load_pdf_from_file(&path, None) {
                         for p in doc.pages().iter().take(600) {
                             pages.push(p.text().map(|t| t.all()).unwrap_or_default());
